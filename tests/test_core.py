@@ -25,6 +25,17 @@ from ppg_collector.monitor import (
     battery_percentage,
 )
 from ppg_collector.protocol import LineKind, csv_columns_for_devices, parse_serial_line
+from ppg_collector.labels import (
+    ENVIRONMENT,
+    LABELS_SUFFIX,
+    MANEUVER,
+    MANEUVER_TIMEOUT_S,
+    SessionLabels,
+    parse_label_list,
+    rewrite_label_columns,
+    summarize,
+    write_labels_file,
+)
 from ppg_collector.library import scan_sessions
 from ppg_collector.plot import MAPPING_SUFFIX, REBUILT_SUFFIX
 from ppg_collector.rebuild import (
@@ -113,7 +124,10 @@ class ProtocolTests(unittest.TestCase):
     def test_csv_columns_follow_device_selection(self) -> None:
         self.assertEqual(
             csv_columns_for_devices(("finger",)),
-            ("timestamp(ms)", "finger", "system_time", "driver_name", "other_name"),
+            (
+                "timestamp(ms)", "finger", "system_time",
+                "driver_name", "other_name", "environment", "maneuver",
+            ),
         )
         wrist_and_wheel = csv_columns_for_devices(("wrist", "wheel"))
         self.assertIn("wrist", wrist_and_wheel)
@@ -121,7 +135,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("wheel_gz", wrist_and_wheel)
         self.assertNotIn("finger", wrist_and_wheel)
         self.assertNotIn("other", wrist_and_wheel)
-        self.assertEqual(len(wrist_and_wheel), 17)
+        self.assertEqual(len(wrist_and_wheel), 19)
         with self.assertRaises(ValueError):
             csv_columns_for_devices(())
 
@@ -130,7 +144,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(parsed.kind, LineKind.DATA)
         self.assertEqual(parsed.payload.wrist_ax, -24)
         self.assertEqual(parsed.payload.wheel_az, 437)
-        self.assertEqual(len(parsed.payload.csv_row), 19)
+        self.assertEqual(len(parsed.payload.csv_row), 21)
 
     def test_parse_enhanced_status(self) -> None:
         parsed = parse_serial_line(STATUS_LINE)
@@ -283,7 +297,7 @@ class RecordingTests(unittest.TestCase):
             with result.csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
                 rows = list(csv.reader(handle))
             self.assertEqual(len(rows), 2)
-            self.assertEqual(len(rows[0]), 19)
+            self.assertEqual(len(rows[0]), 21)
             self.assertEqual(rows[1][1], "1843")
 
     def test_safe_prefix(self) -> None:
@@ -317,9 +331,11 @@ class RecordingTests(unittest.TestCase):
                     "system_time",
                     "driver_name",
                     "other_name",
+                    "environment",
+                    "maneuver",
                 ],
             )
-            self.assertEqual(len(rows[1]), 11)
+            self.assertEqual(len(rows[1]), 13)
 
 
     def test_subject_names_are_written_into_every_row(self) -> None:
@@ -513,6 +529,17 @@ class LibraryTests(unittest.TestCase):
             # 实时录的那份不受影响。
             self.assertIsNotNone(session.video_path)
 
+    def test_only_the_csv_named_after_its_folder_is_a_session(self) -> None:
+        # 标注时间段表、帧时间对照表，以及人自己丢进去的表，都不该被列成采集。
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = self._session(root, "2026-09-19_10-00-00", live=True, rebuilt=True)
+            stem = folder.name
+            (folder / f"{stem}{LABELS_SUFFIX}").write_text("group,label\n", encoding="utf-8")
+            (folder / "我的笔记_2026-09-19_10-00-00.csv").write_text("a\n", encoding="utf-8")
+            sessions = scan_sessions(root)
+            self.assertEqual([s.csv_path.name for s in sessions], [f"{stem}.csv"])
+
     def test_mapping_table_is_not_listed_as_its_own_session(self) -> None:
         # 对照表也是 .csv，早先它让每一次重建过的采集在列表里出现两次。
         with tempfile.TemporaryDirectory() as temporary:
@@ -567,6 +594,120 @@ class RebuildAvailabilityTests(unittest.TestCase):
     def test_multi_selection_is_not_supported(self) -> None:
         self.assertFalse(self._can([self._Fake(self.FULL), self._Fake(self.FULL)]))
         self.assertFalse(self._can([]))
+
+
+class LabelTests(unittest.TestCase):
+    """实时标注：两条轨道、按行切时间段、撤销、超时。"""
+
+    def _feed(self, labels: SessionLabels, rows: range) -> list[tuple[str, ...]]:
+        return [labels.on_row(row, row * 48, f"t{row}") for row in rows]
+
+    def test_environment_persists_and_clicking_it_again_does_not_clear_it(self) -> None:
+        labels = SessionLabels()
+        labels.press(ENVIRONMENT, "城区", 0.0)
+        self.assertIsNone(labels.press(ENVIRONMENT, "城区", 1.0))   # 手抖多点一下
+        written = self._feed(labels, range(1, 6))
+        self.assertTrue(all(row[0] == "城区" for row in written))
+
+    def test_maneuver_starts_on_click_and_ends_on_second_click(self) -> None:
+        labels = SessionLabels()
+        self._feed(labels, range(1, 3))
+        labels.press(MANEUVER, "左转", 0.0)
+        middle = self._feed(labels, range(3, 6))
+        labels.press(MANEUVER, "左转", 5.0)
+        after = self._feed(labels, range(6, 8))
+        self.assertEqual([row[1] for row in middle], ["左转"] * 3)
+        self.assertEqual([row[1] for row in after], ["", ""])
+        segment = [s for s in labels.segments() if s.group == MANEUVER][0]
+        self.assertEqual((segment.first_row, segment.last_row), (3, 5))
+
+    def test_clicking_another_maneuver_switches_directly(self) -> None:
+        labels = SessionLabels()
+        labels.press(MANEUVER, "左变道", 0.0)
+        self._feed(labels, range(1, 4))
+        labels.press(MANEUVER, "右变道", 3.0)
+        self._feed(labels, range(4, 6))
+        labels.finish()
+        found = [(s.label, s.first_row, s.last_row) for s in labels.segments()]
+        self.assertEqual(found, [("左变道", 1, 3), ("右变道", 4, 5)])
+
+    def test_the_two_tracks_are_independent(self) -> None:
+        labels = SessionLabels()
+        labels.press(ENVIRONMENT, "城区", 0.0)
+        labels.press(MANEUVER, "左转", 0.0)
+        self.assertEqual(self._feed(labels, range(1, 2)), [("城区", "左转")])
+        labels.press(MANEUVER, "左转", 1.0)
+        self.assertEqual(self._feed(labels, range(2, 3)), [("城区", "")])
+
+    def test_forgotten_maneuver_times_out_and_is_flagged(self) -> None:
+        labels = SessionLabels()
+        labels.press(MANEUVER, "掉头", 0.0)
+        self._feed(labels, range(1, 4))
+        self.assertEqual(labels.expire(MANEUVER_TIMEOUT_S - 1), [])
+        self.assertEqual(labels.expire(MANEUVER_TIMEOUT_S), ["掉头"])
+        self.assertEqual(self._feed(labels, range(4, 5)), [("", "")])
+        segment = labels.segments()[0]
+        self.assertTrue(segment.timed_out)
+        self.assertEqual(segment.last_row, 3)
+
+    def test_undo_restores_the_previous_label_and_rewrites_the_csv(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            recorder = SessionRecorder()
+            recorder.start(Path(temporary), "undo", False)
+            sample = parse_serial_line(SAMPLE_LINE).payload
+            labels = SessionLabels()
+
+            def write(count: int) -> None:
+                for _ in range(count):
+                    row = recorder.row_count + 1
+                    recorder.write_sample(
+                        sample, labels.on_row(row, row * 48, sample.system_time)
+                    )
+
+            labels.press(ENVIRONMENT, "城区", 0.0)
+            write(3)
+            labels.press(ENVIRONMENT, "高速", 1.0)       # 点错了
+            write(2)
+            self.assertEqual(labels.undo(), "切到 高速")
+            write(2)
+            labels.finish()
+            result = recorder.stop()
+
+            self.assertTrue(labels.needs_rewrite)
+            changed = rewrite_label_columns(result.csv_path, labels.segments())
+            self.assertEqual(changed, 2)
+            with result.csv_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.reader(handle))
+            column = rows[0].index("environment")
+            self.assertEqual([row[column] for row in rows[1:]], ["城区"] * 7)
+            self.assertEqual(
+                [(s.label, s.first_row, s.last_row) for s in labels.segments()],
+                [("城区", 1, 7)],
+            )
+
+    def test_labels_file_lists_segments_with_times(self) -> None:
+        labels = SessionLabels()
+        labels.press(ENVIRONMENT, "高速", 0.0)
+        labels.press(MANEUVER, "急刹", 0.0)
+        self._feed(labels, range(1, 3))
+        labels.finish()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / f"x{LABELS_SUFFIX}"
+            write_labels_file(path, labels.segments())
+            with path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.reader(handle))
+        self.assertEqual(rows[0][:4], ["group", "label", "start_time", "end_time"])
+        self.assertEqual([row[1] for row in rows[1:]], ["高速", "急刹"])
+        self.assertEqual(rows[1][2:4], ["t1", "t2"])
+        summary = summarize(labels.segments())
+        self.assertEqual(summary["environment"]["高速"]["segments"], 1)
+        self.assertEqual(summary["timed_out"], 0)
+
+    def test_label_list_accepts_common_separators(self) -> None:
+        self.assertEqual(
+            parse_label_list("城区、高速,拥堵，山路  弯道、城区"),
+            ["城区", "高速", "拥堵", "山路", "弯道"],
+        )
 
 
 class SettingsTests(unittest.TestCase):

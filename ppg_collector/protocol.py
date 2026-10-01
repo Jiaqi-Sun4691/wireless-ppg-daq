@@ -26,7 +26,10 @@ DATA_COLUMNS = (
 )
 
 SUBJECT_COLUMNS = ("driver_name", "other_name")
-CSV_COLUMNS = DATA_COLUMNS + ("system_time",) + SUBJECT_COLUMNS
+# 实时标注的两条轨道。始终放在 CSV 末尾，没标就空着——多次采集拼起来训练时
+# 列是对齐的。
+LABEL_COLUMNS = ("environment", "maneuver")
+CSV_COLUMNS = DATA_COLUMNS + ("system_time",) + SUBJECT_COLUMNS + LABEL_COLUMNS
 
 DEVICE_IDS = ("finger", "wrist", "other", "wheel")
 DEVICE_LABELS = {
@@ -66,7 +69,7 @@ def csv_columns_for_devices(selected_devices: tuple[str, ...] | list[str]) -> tu
         for column in DATA_COLUMNS
         if column == "timestamp(ms)" or FIELD_DEVICE[column] in selected
     )
-    return sensor_columns + ("system_time",) + SUBJECT_COLUMNS
+    return sensor_columns + ("system_time",) + SUBJECT_COLUMNS + LABEL_COLUMNS
 
 
 FLAG_PPG_OK = 0x01
@@ -123,12 +126,14 @@ class DataSample:
         )
 
     @property
-    def csv_row(self) -> tuple[object, ...]:
+    def system_time(self) -> str:
         # Match the system_time format used by the existing CSV collector.
-        return self.values + (
-            self.received_at.strftime("%Y-%m-%d %H:%M:%S"),
-            "",
-            "",
+        return self.received_at.strftime("%Y-%m-%d %H:%M:%S")
+
+    @property
+    def csv_row(self) -> tuple[object, ...]:
+        return self.values + (self.system_time,) + ("",) * (
+            len(SUBJECT_COLUMNS) + len(LABEL_COLUMNS)
         )
 
     def csv_row_for_devices(
@@ -136,13 +141,15 @@ class DataSample:
         selected_devices: tuple[str, ...] | list[str],
         driver_name: str = "",
         other_name: str = "",
+        labels: tuple[str, ...] = ("", ""),
     ) -> tuple[object, ...]:
         columns = csv_columns_for_devices(selected_devices)
         value_by_column = dict(zip(DATA_COLUMNS, self.values))
         extras = {
-            "system_time": self.received_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "system_time": self.system_time,
             "driver_name": driver_name,
             "other_name": other_name,
+            **dict(zip(LABEL_COLUMNS, labels)),
         }
         return tuple(
             extras[column] if column in extras else value_by_column[column]

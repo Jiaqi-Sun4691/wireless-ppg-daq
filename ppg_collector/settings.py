@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
 
+from .labels import DEFAULT_ENVIRONMENT_LABELS, DEFAULT_MANEUVER_LABELS
+
 
 @dataclass(slots=True)
 class AppSettings:
@@ -24,6 +26,12 @@ class AppSettings:
     )
     master_mac: str = ""
     firmware_fqbn: str = "自动识别（稳定优先）"
+    environment_labels: list[str] = field(
+        default_factory=lambda: list(DEFAULT_ENVIRONMENT_LABELS)
+    )
+    maneuver_labels: list[str] = field(
+        default_factory=lambda: list(DEFAULT_MANEUVER_LABELS)
+    )
 
 
 def settings_path() -> Path:

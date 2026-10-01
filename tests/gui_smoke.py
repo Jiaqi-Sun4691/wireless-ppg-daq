@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import math
 import os
 import re
@@ -62,6 +63,7 @@ EXPECTED_HEADER = [
     "wheel_gx", "wheel_gy", "wheel_gz",
     "system_time",
     "driver_name", "other_name",
+    "environment", "maneuver",
 ]
 
 
@@ -94,6 +96,12 @@ def check_layout(app: PPGCollectorApp) -> None:
     assert len(app.firmware_tree.get_children()) == 5
     assert app.firmware_fqbn_var.get() == AUTO_BOARD_SELECTION
     assert not hasattr(app, "demo_button"), "演示模式应该已经彻底移除"
+    # 标注栏：默认标签都在，没采集时一个都点不了。
+    assert "城区" in app.label_buttons["environment"]
+    assert "左转" in app.label_buttons["maneuver"]
+    for buttons in app.label_buttons.values():
+        for button in buttons.values():
+            assert str(button.cget("state")) == "disabled", "没在采集时标注按钮不该能点"
 
 
 def check_firmware_wizard(app: PPGCollectorApp) -> None:
@@ -145,6 +153,30 @@ def start_recording(app: PPGCollectorApp, workspace: Path) -> None:
         f"开始时刻没填上：{app.start_time_var.get()!r}"
 
 
+def label_start(app: PPGCollectorApp) -> None:
+    """采集中：点环境，再开始一个操作。"""
+    for button in app.label_buttons["environment"].values():
+        assert str(button.cget("state")) == "normal", "采集中标注按钮应该能点"
+    app.label_buttons["environment"]["城区"].invoke()
+    app.label_buttons["maneuver"]["左转"].invoke()
+    assert str(app.label_buttons["environment"]["城区"].cget("style")) == "LabelEnvOn.TButton"
+    assert str(app.label_buttons["maneuver"]["左转"].cget("style")) == "LabelManOn.TButton"
+
+
+def label_mistake(app: PPGCollectorApp) -> None:
+    """再点一次左转结束它；然后误点了高速。"""
+    app.label_buttons["maneuver"]["左转"].invoke()
+    assert app.session_labels.tracks["maneuver"].current is None, "再点一次没有结束操作"
+    app.label_buttons["environment"]["高速"].invoke()
+    assert "高速" in app.label_undo_var.get(), app.label_undo_var.get()
+
+
+def label_undo(app: PPGCollectorApp) -> None:
+    """撤销误点：环境回到城区。之前按高速写进 CSV 的行，停止时要被改回来。"""
+    app.label_undo_button.invoke()
+    assert app.session_labels.tracks["environment"].current == "城区"
+
+
 def finish_recording(app: PPGCollectorApp, summary: dict) -> None:
     app._stop_recording()
     assert app.plot_status_text.get_text() == "Status: PAUSED"
@@ -172,8 +204,38 @@ def finish_recording(app: PPGCollectorApp, summary: dict) -> None:
     assert len(rows) >= 10, f"只写了 {len(rows) - 1} 行"
     assert rows[0] == EXPECTED_HEADER, f"表头没有跟随设备勾选：{rows[0]}"
     # 姓名要每行都有——单个 CSV 分享出去必须自带身份信息。
+    driver_at, other_at = rows[0].index("driver_name"), rows[0].index("other_name")
     for row in rows[1:]:
-        assert row[-2:] == ["张三", "李四"], f"某行缺姓名：{row}"
+        assert (row[driver_at], row[other_at]) == ("张三", "李四"), f"某行缺姓名：{row}"
+
+    # 标注：环境点下去之后一直是城区，误点的高速被撤销后一行都不剩；
+    # 左转是中间连续的一段。
+    env_at, man_at = rows[0].index("environment"), rows[0].index("maneuver")
+    environment = [row[env_at] for row in rows[1:]]
+    maneuver = [row[man_at] for row in rows[1:]]
+    assert "高速" not in environment, "撤销掉的高速还留在 CSV 里"
+    first = environment.index("城区")
+    assert set(environment[first:]) == {"城区"}, "环境中途断了"
+    turned = [i for i, value in enumerate(maneuver) if value == "左转"]
+    assert turned, "CSV 里没有左转"
+    assert turned == list(range(turned[0], turned[-1] + 1)), "左转不是连续的一段"
+    assert set(maneuver) <= {"", "左转"}
+
+    labels_file = csv_path.with_name(csv_path.stem + "_标注.csv")
+    assert labels_file.is_file(), "标注时间段表没有写出来"
+    with labels_file.open(encoding="utf-8", newline="") as handle:
+        segments = list(csv.DictReader(handle))
+    assert [(s["group"], s["label"]) for s in segments] == [
+        ("environment", "城区"), ("maneuver", "左转"),
+    ], segments
+    assert int(segments[1]["start_row"]) == turned[0] + 1
+    assert int(segments[1]["end_row"]) == turned[-1] + 1
+    meta = json.loads((session_directory / "session.json").read_text(encoding="utf-8"))
+    assert meta["labels"]["maneuver"]["左转"]["segments"] == 1, meta.get("labels")
+    for buttons in app.label_buttons.values():
+        for button in buttons.values():
+            assert str(button.cget("state")) == "disabled", "停止后标注按钮应该变灰"
+    summary["labels"] = f"环境 {len(environment) - first} 行 / 左转 {len(turned)} 行"
 
     # 停止后不清空：事后回填笔记时还要看。
     assert re.fullmatch(r"\d{2}:\d{2}:\d{2}", app.start_time_var.get()), \
@@ -246,7 +308,10 @@ def main() -> None:
         (0, lambda: app._start_replay(str(write_replay_source(workspace)), speed=10.0)),
         (2000, lambda: check_stream(app)),
         (0, lambda: start_recording(app, workspace)),
-        (1500, lambda: finish_recording(app, summary)),
+        (300, lambda: label_start(app)),
+        (400, lambda: label_mistake(app)),
+        (300, lambda: label_undo(app)),
+        (500, lambda: finish_recording(app, summary)),
         (0, lambda: check_files_list(app, workspace)),
     ]
 
@@ -284,7 +349,7 @@ def main() -> None:
         raise failures[0]
     print(
         f"GUI 自检通过：收到 {summary['samples']} 个样本，"
-        f"写入 {summary['rows']} 行 CSV，录屏 {summary['video']}"
+        f"写入 {summary['rows']} 行 CSV，录屏 {summary['video']}，标注 {summary['labels']}"
     )
 
 

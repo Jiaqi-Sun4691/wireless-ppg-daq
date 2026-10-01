@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 from matplotlib.figure import Figure
+from matplotlib.transforms import offset_copy
 
 PLOT_WINDOW = 400            # 曲线上保留多少个采样点
 SIM_WINDOW_MS = 3000         # 相关性用多长的滑窗
@@ -79,14 +80,23 @@ def build_ppg_figure(figsize: tuple[float, float] = (10, 6), dpi: int = 100) -> 
     axis.legend(loc="upper right")
     axis.set_ylim(*Y_LIMITS)
 
-    common = dict(transform=axis.transAxes, va="top", color="black")
-    time_text = axis.text(0.02, 1.04, "System time: --", fontsize=11, fontweight="bold", **common)
-    status_text = axis.text(0.70, 1.04, "Status: PAUSED", fontsize=11, fontweight="bold", **common)
-    axis.text(0.02, 0.97, "Real-time similarity", fontsize=11, fontweight="bold", **common)
+    # 文字竖直方向按"离图框上沿多少磅"摆，不按图高的百分比摆。按百分比的话
+    # 图一变矮行距就跟着缩——界面加了标注栏、波形图变矮之后，三行相关系数就
+    # 挤成一团，System time 也压到了图框线上。字号本身是磅，间距也用磅，排版
+    # 才不随图的高低变形。
+    # 这几个磅数是在重建录屏的尺寸（1560×550、dpi 120，图框高 264 磅）下由
+    # 原来的百分比换算来的，所以那个尺寸下画面和原来逐像素一致。
+    def text(x, offset_points, label, **style):
+        transform = offset_copy(axis.transAxes, fig=figure, y=offset_points, units="points")
+        return axis.text(x, 1.0, label, transform=transform, va="top", color="black", **style)
+
+    time_text = text(0.02, 10.56, "System time: --", fontsize=11, fontweight="bold")
+    status_text = text(0.70, 10.56, "Status: PAUSED", fontsize=11, fontweight="bold")
+    text(0.02, -7.92, "Real-time similarity", fontsize=11, fontweight="bold")
     corr_texts = {
-        "fw": axis.text(0.02, 0.90, "Finger ↔ Wrist: N/A", fontsize=10, **common),
-        "fo": axis.text(0.02, 0.85, "Finger ↔ Other: N/A", fontsize=10, **common),
-        "wo": axis.text(0.02, 0.80, "Wrist ↔ Other: N/A", fontsize=10, **common),
+        "fw": text(0.02, -26.4, "Finger ↔ Wrist: N/A", fontsize=10),
+        "fo": text(0.02, -39.6, "Finger ↔ Other: N/A", fontsize=10),
+        "wo": text(0.02, -52.8, "Wrist ↔ Other: N/A", fontsize=10),
     }
 
     figure.subplots_adjust(left=0.09, right=0.98, bottom=0.10, top=0.90)

@@ -38,6 +38,7 @@ import signal
 import subprocess
 
 from .library import SessionFile, scan_sessions
+from . import __version__
 from .plot import (
     PLOT_WINDOW,
     SIM_WINDOW_MS,
@@ -45,6 +46,19 @@ from .plot import (
     correlation,
     format_correlation,
 )
+from .labels import (
+    ENVIRONMENT,
+    GROUP_NAMES,
+    MANEUVER,
+    MANEUVER_TIMEOUT_S,
+    SessionLabels,
+    labels_path_for,
+    parse_label_list,
+    rewrite_label_columns,
+    summarize,
+    write_labels_file,
+)
+from .protocol import LABEL_COLUMNS
 from .rebuild import Cancelled, rebuild_session
 from .recorder import SessionRecorder, configure_ffmpeg
 from .serial_io import ReplayWorker, SerialEvent, SerialWorker, available_ports
@@ -404,6 +418,17 @@ class PPGCollectorApp:
         self.device_selection_controls: list[ttk.Widget] = []
         self.active_recording_devices: tuple[str, ...] = ()
 
+        # 实时标注：只在采集中存在，停止时落盘后丢弃。
+        self.session_labels: SessionLabels | None = None
+        self.label_buttons: dict[str, dict[str, ttk.Button]] = {}
+        self.label_rows: dict[str, tk.Frame] = {}
+        self.label_status_var = tk.StringVar(value="")
+        self.label_undo_var = tk.StringVar(value="撤销")
+        self.environment_labels_var = tk.StringVar(
+            value="、".join(self.settings.environment_labels)
+        )
+        self.maneuver_labels_var = tk.StringVar(value="、".join(self.settings.maneuver_labels))
+
         self._configure_styles()
         self._build_ui()
         self._refresh_ports(first_run=True)
@@ -449,6 +474,25 @@ class PPGCollectorApp:
             font=("Helvetica Neue", 11, "bold"),
             borderwidth=0,
         )
+        # 实时标注按钮：在晃动的车上用触控板点，要大；选中的那个要一眼看得出来。
+        for name, background, hover, foreground in (
+            ("Label.TButton", "#EEF2F7", "#E1E8F0", COLORS["text"]),
+            ("LabelEnvOn.TButton", "#0F6E56", "#0F6E56", "#FFFFFF"),
+            ("LabelManOn.TButton", "#534AB7", "#534AB7", "#FFFFFF"),
+        ):
+            style.configure(
+                name,
+                background=background,
+                foreground=foreground,
+                padding=(16, 10),
+                font=("Helvetica Neue", 13, "bold"),
+                borderwidth=0,
+            )
+            style.map(
+                name,
+                background=[("disabled", "#F4F6F9"), ("active", hover)],
+                foreground=[("disabled", "#A9B4C2")],
+            )
         style.configure("TNotebook", background=COLORS["background"], borderwidth=0)
         style.configure(
             "TNotebook.Tab",
@@ -647,10 +691,202 @@ class PPGCollectorApp:
         """Subject row, device status strip, then the original plot."""
         page = self.capture_tab
         page.columnconfigure(0, weight=1)
-        page.rowconfigure(2, weight=1)
+        page.rowconfigure(3, weight=1)
         self._build_subject_row(page)
         self.overview_tab.grid(row=1, column=0, sticky="ew", pady=(0, 10))
-        self.plot_tab.grid(row=2, column=0, sticky="nsew")
+        self._build_label_bar(page)
+        self.plot_tab.grid(row=3, column=0, sticky="nsew")
+
+    def _build_label_bar(self, parent: tk.Misc) -> None:
+        """实时标注栏：环境一组、操作一组，下面是当前状态和撤销。
+
+        放在采集页而不是单开一页：开车时人就停在这一页，单独一页的话不小心
+        切走了，点了也白点；而且边标边能瞄到设备状态和波形。
+        """
+        bar = tk.Frame(
+            parent,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+            padx=10,
+            pady=8,
+        )
+        bar.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        bar.columnconfigure(1, weight=1)
+        for row, group in enumerate(LABEL_COLUMNS):
+            tk.Label(
+                bar,
+                text=GROUP_NAMES[group],
+                bg=COLORS["surface"],
+                fg=COLORS["muted"],
+                font=("Helvetica Neue", 11, "bold"),
+                width=4,
+                anchor="w",
+            ).grid(row=row, column=0, sticky="w", pady=3)
+            holder = tk.Frame(bar, bg=COLORS["surface"])
+            holder.grid(row=row, column=1, sticky="w", pady=3)
+            self.label_rows[group] = holder
+
+        footer = tk.Frame(bar, bg=COLORS["surface"])
+        footer.grid(row=len(LABEL_COLUMNS), column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        footer.columnconfigure(0, weight=1)
+        tk.Label(
+            footer,
+            textvariable=self.label_status_var,
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            font=("Helvetica Neue", 11),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        self.label_undo_button = ttk.Button(
+            footer,
+            textvariable=self.label_undo_var,
+            style="Secondary.TButton",
+            command=self._undo_label,
+            state="disabled",
+        )
+        self.label_undo_button.grid(row=0, column=1, sticky="e")
+        self._rebuild_label_buttons()
+        self._set_label_bar_enabled(False)
+
+    def _rebuild_label_buttons(self) -> None:
+        lists = {
+            ENVIRONMENT: self.settings.environment_labels,
+            MANEUVER: self.settings.maneuver_labels,
+        }
+        self.label_buttons = {}
+        for group, holder in self.label_rows.items():
+            for child in holder.winfo_children():
+                child.destroy()
+            self.label_buttons[group] = {}
+            for label in lists[group]:
+                button = ttk.Button(
+                    holder,
+                    text=label,
+                    style="Label.TButton",
+                    command=lambda g=group, value=label: self._press_label(g, value),
+                )
+                button.pack(side="left", padx=(0, 6))
+                self.label_buttons[group][label] = button
+
+    def _set_label_bar_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for buttons in self.label_buttons.values():
+            for button in buttons.values():
+                button.configure(state=state)
+        if not enabled:
+            self.label_undo_button.configure(state="disabled")
+            self.label_undo_var.set("撤销")
+            self.label_status_var.set(
+                "开始采集后可以标注。环境点一下切换；操作点一下开始，再点一下结束。"
+            )
+        self._refresh_label_bar(time.monotonic())
+
+    def _press_label(self, group: str, label: str) -> None:
+        if self.session_labels is None:
+            return
+        description = self.session_labels.press(group, label, time.monotonic())
+        if description is not None:
+            self._log(f"标注：{description}")
+        self._refresh_label_bar(time.monotonic())
+
+    def _undo_label(self) -> None:
+        if self.session_labels is None:
+            return
+        description = self.session_labels.undo()
+        if description is not None:
+            self._log(f"撤销标注：{description}")
+            self.footer_var.set(f"已撤销：{description}")
+        self._refresh_label_bar(time.monotonic())
+
+    def _refresh_label_bar(self, now: float) -> None:
+        labels = self.session_labels
+        if labels is not None:
+            for label in labels.expire(now):
+                message = (
+                    f"「{label}」超过 {MANEUVER_TIMEOUT_S:.0f} 秒没点结束，已自动结束，"
+                    "标注表里记为超时，事后请核对这一段。"
+                )
+                self._log(message, error=True)
+                self.footer_var.set(message)
+                self._play_label_sound()
+
+        for group, buttons in self.label_buttons.items():
+            track = labels.tracks[group] if labels is not None else None
+            for label, button in buttons.items():
+                active = track is not None and track.current == label
+                if active:
+                    style = "LabelEnvOn.TButton" if group == ENVIRONMENT else "LabelManOn.TButton"
+                else:
+                    style = "Label.TButton"
+                text = label
+                if active and track.toggle and track.since is not None:
+                    text = f"{label}  {int(now - track.since)}s"
+                if str(button.cget("style")) != style:
+                    button.configure(style=style)
+                if str(button.cget("text")) != text:
+                    button.configure(text=text)
+
+        if labels is None:
+            return
+        parts = []
+        for group in LABEL_COLUMNS:
+            track = labels.tracks[group]
+            if track.current is None or track.since is None:
+                continue
+            elapsed = int(now - track.since)
+            shown = f"{elapsed}s" if track.toggle else self._format_duration(elapsed)
+            parts.append(f"{GROUP_NAMES[group]} {track.current} {shown}")
+        self.label_status_var.set(
+            "当前：" + "　·　".join(parts) if parts else "当前：还没有标注，先点一下环境。"
+        )
+        hint = labels.undo_hint
+        self.label_undo_var.set(f"撤销：{hint}" if hint else "撤销")
+        self.label_undo_button.configure(state="normal" if hint else "disabled")
+
+    def _play_label_sound(self) -> None:
+        # 不受「故障提示音」开关管：这一声是告诉副驾"操作被自动结束了"，
+        # 和设备报警是两回事。
+        try:
+            subprocess.Popen(
+                ["afplay", f"{self.SOUND_DIRECTORY}/Glass.aiff"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            try:
+                self.root.bell()
+            except tk.TclError:
+                pass
+
+    def _save_session_labels(self, labels: SessionLabels, result) -> list[str]:
+        """停止采集后：按需重写标签列、写时间段表、把概要记进 session.json。"""
+        segments = labels.segments()
+        if not result.row_count or result.csv_path is None or not segments:
+            return []
+        try:
+            if labels.needs_rewrite:
+                changed = rewrite_label_columns(result.csv_path, segments)
+                if changed:
+                    self._log(f"按撤销后的标注，重写了 {changed:,} 行的标签列。")
+            path = labels_path_for(result.csv_path)
+            write_labels_file(path, segments)
+            self.recorder.update_metadata(labels=summarize(segments))
+        except OSError as exc:
+            self._log(f"标注没有保存成功：{exc}", error=True)
+            messagebox.showerror(
+                "标注没有保存成功",
+                f"CSV 数据已经保存，但标注写入失败：\n\n{exc}",
+            )
+            return [f"标注没有保存成功：{exc}"]
+        environment = sum(1 for s in segments if s.group == ENVIRONMENT)
+        maneuver = len(segments) - environment
+        timed_out = sum(1 for s in segments if s.timed_out)
+        summary = f"标注：环境 {environment} 段、操作 {maneuver} 段"
+        if timed_out:
+            summary += f"（{timed_out} 段超时自动结束，请核对）"
+        self._log(f"{summary}。时间段表：{path}")
+        return [summary, f"标注表：{path}"]
 
     def _build_subject_row(self, parent: tk.Misc) -> None:
         """Who is driving / who is the reference — recorded per session.
@@ -764,6 +1000,11 @@ class PPGCollectorApp:
         self.plot_corr_fo_text = parts.corr_texts["fo"]
         self.plot_corr_wo_text = parts.corr_texts["wo"]
         self.plot_canvas = FigureCanvasTkAgg(self.figure, master=self.plot_tab)
+        # plot.py 里的边距是按图高的比例给的，这是为了重建录屏的固定尺寸。
+        # 界面里的图会随窗口变矮（采集页加了标注栏之后更明显），比例边距就
+        # 装不下底部的刻度和「Sample Index」。界面这张图单独按磅数补足底边距；
+        # 重建录屏不经过这里，画面不受影响。
+        self.plot_canvas.mpl_connect("resize_event", self._fit_plot_margins)
         self.plot_canvas.draw()
         self.plot_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
 
@@ -2131,12 +2372,51 @@ class PPGCollectorApp:
             fg=COLORS["muted"],
         ).pack(side="left", padx=8)
 
+        ttk.Separator(page, orient="horizontal").grid(row=11, column=0, columnspan=3, sticky="ew", pady=14)
+
+        tk.Label(
+            page,
+            text="实时标注",
+            bg=COLORS["surface"],
+            fg=COLORS["navy"],
+            font=("Helvetica Neue", 18, "bold"),
+        ).grid(row=12, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+        self._settings_label(page, "环境标签", 13)
+        self.environment_labels_entry = ttk.Entry(page, textvariable=self.environment_labels_var)
+        self.environment_labels_entry.grid(row=13, column=1, sticky="ew", padx=10, pady=5)
+        tk.Label(
+            page,
+            text="点一下切换，持续到点别的",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=("Helvetica Neue", 9),
+        ).grid(row=13, column=2, sticky="w")
+
+        self._settings_label(page, "操作标签", 14)
+        self.maneuver_labels_entry = ttk.Entry(page, textvariable=self.maneuver_labels_var)
+        self.maneuver_labels_entry.grid(row=14, column=1, sticky="ew", padx=10, pady=5)
+        tk.Label(
+            page,
+            text=f"点一下开始、再点一下结束；超过 {MANEUVER_TIMEOUT_S:.0f} 秒自动结束",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=("Helvetica Neue", 9),
+        ).grid(row=14, column=2, sticky="w")
+        tk.Label(
+            page,
+            text="标签之间用顿号或逗号隔开。采集中不能改。",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=("Helvetica Neue", 9),
+        ).grid(row=15, column=1, sticky="w", padx=10)
+
         ttk.Button(
             page,
             text="保存设置",
             style="Primary.TButton",
             command=self._save_settings_from_ui,
-        ).grid(row=11, column=1, sticky="w", padx=10, pady=(12, 5))
+        ).grid(row=16, column=1, sticky="w", padx=10, pady=(12, 5))
 
         info = tk.Label(
             page,
@@ -2149,7 +2429,7 @@ class PPGCollectorApp:
             pady=12,
             wraplength=760,
         )
-        info.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        info.grid(row=17, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         self._update_device_selection_summary()
 
     def _selected_devices(self) -> tuple[str, ...]:
@@ -2211,7 +2491,7 @@ class PPGCollectorApp:
         ).grid(row=0, column=0, sticky="ew")
         tk.Label(
             footer,
-            text="v0.1",
+            text=f"v{__version__}",
             bg=COLORS["background"],
             fg=COLORS["muted"],
             font=("Helvetica Neue", 9),
@@ -2475,7 +2755,16 @@ class PPGCollectorApp:
         self._append_plot_sample(sample)
         if self.recorder.active:
             if sample.timestamp_ms != self.last_recorded_timestamp:
-                self.recorder.write_sample(sample)
+                labels = ("", "")
+                if self.session_labels is not None:
+                    # 行号就是这一行在 CSV 里的序号，时间段按它切，
+                    # 撤销后重写标签列时也按它对回去。
+                    labels = self.session_labels.on_row(
+                        self.recorder.row_count + 1,
+                        sample.timestamp_ms,
+                        sample.system_time,
+                    )
+                self.recorder.write_sample(sample, labels)
                 self.last_recorded_timestamp = sample.timestamp_ms
             else:
                 self.duplicate_timestamps += 1
@@ -2485,6 +2774,15 @@ class PPGCollectorApp:
         self.plot_data["finger"].append(sample.finger)
         self.plot_data["wrist"].append(sample.wrist)
         self.plot_data["other"].append(sample.other)
+
+    PLOT_BOTTOM_POINTS = 40   # x 轴刻度 + "Sample Index" 大约要这么高
+
+    def _fit_plot_margins(self, _event=None) -> None:
+        height_points = self.figure.get_figheight() * 72
+        if height_points <= 0:
+            return
+        bottom = max(0.10, self.PLOT_BOTTOM_POINTS / height_points)
+        self.figure.subplots_adjust(bottom=min(bottom, 0.4))
 
     def _refresh_plot(self, now: float) -> None:
         self.plot_time_text.set_text(
@@ -2511,6 +2809,8 @@ class PPGCollectorApp:
         for node_id, node in self.monitor.snapshot().items():
             self._update_node_card(node_id, node)
         self._check_device_alerts(now)
+        if self.session_labels is not None:
+            self._refresh_label_bar(now)
 
         rate = self._sample_rate(now)
         self.rate_var.set(f"{rate:.1f} Hz")
@@ -2934,6 +3234,10 @@ class PPGCollectorApp:
             return
 
         self.recording_started_at = time.monotonic()
+        # 每次采集都从空白开始：换一次采集往往也换了路段，沿用上一次的环境
+        # 容易把它错带过来。
+        self.session_labels = SessionLabels()
+        self._set_label_bar_enabled(True)
         # 停止后不清空：常常要事后回填笔记、对行车视频的时间轴。
         self.start_time_var.set(datetime.now().strftime("%H:%M:%S"))
         self.notebook.select(self.capture_tab)
@@ -2945,6 +3249,9 @@ class PPGCollectorApp:
         self.stop_button.configure(state="normal")
         self.output_entry.configure(state="disabled")
         self.prefix_entry.configure(state="disabled")
+        # 采集中改标签，按钮会被重建，正在进行的标注就乱了。
+        self.environment_labels_entry.configure(state="disabled")
+        self.maneuver_labels_entry.configure(state="disabled")
         self._set_device_selection_state("disabled")
         for widget in (self.driver_entry, self.other_entry, self.note_entry):
             widget.configure(state="disabled")
@@ -2968,12 +3275,20 @@ class PPGCollectorApp:
     def _stop_recording(self, disconnected: bool = False) -> None:
         if not self.recorder.active:
             return
+        labels = self.session_labels
+        self.session_labels = None
+        if labels is not None:
+            # 还在进行的环境和操作都在最后一行结束。
+            labels.finish()
         result = self.recorder.stop()
         self.recording_started_at = None
+        self._set_label_bar_enabled(False)
         self.stop_button.configure(state="disabled")
         self.start_button.configure(state="normal" if self.connected and not disconnected else "disabled")
         self.output_entry.configure(state="normal")
         self.prefix_entry.configure(state="normal")
+        self.environment_labels_entry.configure(state="normal")
+        self.maneuver_labels_entry.configure(state="normal")
         self._set_device_selection_state("normal")
         for widget in (self.driver_entry, self.other_entry, self.note_entry):
             widget.configure(state="normal")
@@ -2990,6 +3305,8 @@ class PPGCollectorApp:
         file_lines.append(f"CSV 列数：{len(result.csv_columns)}")
         if self.duplicate_timestamps:
             file_lines.append(f"跳过重复时间戳：{self.duplicate_timestamps:,} 条")
+        if labels is not None:
+            file_lines.extend(self._save_session_labels(labels, result))
         if result.video_path and result.video_path.exists():
             file_lines.append(f"波形录像：{result.video_path}")
         elif self.recorder.video_error:
@@ -3022,6 +3339,12 @@ class PPGCollectorApp:
                 "设置不正确",
                 "请确保：离线时间大于 250 ms，延迟时间小于离线时间，卡死窗口至少 0.5 秒。",
             )
+            return
+
+        environment_labels = parse_label_list(self.environment_labels_var.get())
+        maneuver_labels = parse_label_list(self.maneuver_labels_var.get())
+        if not environment_labels or not maneuver_labels:
+            messagebox.showerror("标注标签不能为空", "环境和操作至少各留一个标签。")
             return
 
         self.monitor.update_thresholds(offline, delayed, flat)
@@ -3063,6 +3386,18 @@ class PPGCollectorApp:
         self.settings.firmware_fqbn = (
             self.firmware_fqbn_var.get().strip() or AUTO_BOARD_SELECTION
         )
+        labels_changed = (environment_labels, maneuver_labels) != (
+            self.settings.environment_labels,
+            self.settings.maneuver_labels,
+        )
+        self.settings.environment_labels = environment_labels
+        self.settings.maneuver_labels = maneuver_labels
+        # 回写整理过的写法（去重、统一分隔符），屏幕上看到的就是实际生效的。
+        self.environment_labels_var.set("、".join(environment_labels))
+        self.maneuver_labels_var.set("、".join(maneuver_labels))
+        if labels_changed and self.session_labels is None:
+            self._rebuild_label_buttons()
+            self._set_label_bar_enabled(False)
         try:
             save_settings(self.settings)
         except OSError as exc:

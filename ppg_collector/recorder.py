@@ -161,12 +161,19 @@ class SessionRecorder:
         except OSError:
             pass
 
-    def write_sample(self, sample: DataSample) -> None:
+    def update_metadata(self, **fields) -> None:
+        """停止之后再往 session.json 里补东西（比如标注概要）。"""
+        if self.session_directory is None or not self.session_directory.is_dir():
+            return
+        self.metadata.update(fields)
+        self._write_metadata()
+
+    def write_sample(self, sample: DataSample, labels: tuple[str, ...] = ("", "")) -> None:
         if self._writer is None or self._file is None:
             return
         self._writer.writerow(
             sample.csv_row_for_devices(
-                self.selected_devices, self.driver_name, self.other_name
+                self.selected_devices, self.driver_name, self.other_name, labels
             )
         )
         self.row_count += 1

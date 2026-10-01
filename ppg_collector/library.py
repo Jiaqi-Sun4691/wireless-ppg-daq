@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import re
 
+from .labels import LABELS_SUFFIX
 from .plot import MAPPING_SUFFIX, REBUILT_SUFFIX
 from .protocol import DEVICE_LABELS, FIELD_DEVICE
 
@@ -175,11 +176,16 @@ def scan_sessions(directory: Path) -> list[SessionFile]:
             if stamp and not video.name.endswith(REBUILT_SUFFIX):
                 videos.setdefault(stamp, video)
 
-    # 帧时间对照表也是 .csv，但它不是一次采集——不排除掉，重建过的采集会
-    # 在列表里出现两次。
+    # 会话文件夹里放着好几个 .csv（帧时间对照表、标注时间段表，还有人自己
+    # 丢进去的东西），只有和文件夹同名的那个才是这次采集。按白名单认，比
+    # 按后缀一个个排除稳——以前漏排除一个，重建过的采集就在列表里出现两次。
+    # 根目录下的平铺式旧文件没有这层约束，仍按后缀排除。
     csv_files = [
-        path for path in list(directory.glob("*.csv")) + list(directory.glob("*/*.csv"))
-        if not path.name.endswith(MAPPING_SUFFIX)
+        path for path in directory.glob("*.csv")
+        if not path.name.endswith((MAPPING_SUFFIX, LABELS_SUFFIX))
+    ] + [
+        path for path in directory.glob("*/*.csv")
+        if path.stem == path.parent.name
     ]
     sessions: list[SessionFile] = []
     for csv_file in csv_files:

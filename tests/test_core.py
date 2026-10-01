@@ -615,10 +615,10 @@ class LabelTests(unittest.TestCase):
 
     def test_environment_persists_and_clicking_it_again_does_not_clear_it(self) -> None:
         labels = SessionLabels()
-        labels.press(ENVIRONMENT, "城区", 0.0)
-        self.assertIsNone(labels.press(ENVIRONMENT, "城区", 1.0))   # 手抖多点一下
+        labels.press(ENVIRONMENT, "平直路", 0.0)
+        self.assertIsNone(labels.press(ENVIRONMENT, "平直路", 1.0))   # 手抖多点一下
         written = self._feed(labels, range(1, 6))
-        self.assertTrue(all(row[0] == "城区" for row in written))
+        self.assertTrue(all(row[0] == "平直路" for row in written))
 
     def test_maneuver_starts_on_click_and_ends_on_second_click(self) -> None:
         labels = SessionLabels()
@@ -644,11 +644,11 @@ class LabelTests(unittest.TestCase):
 
     def test_the_two_tracks_are_independent(self) -> None:
         labels = SessionLabels()
-        labels.press(ENVIRONMENT, "城区", 0.0)
+        labels.press(ENVIRONMENT, "平直路", 0.0)
         labels.press(MANEUVER, "左转", 0.0)
-        self.assertEqual(self._feed(labels, range(1, 2)), [("城区", "左转")])
+        self.assertEqual(self._feed(labels, range(1, 2)), [("平直路", "左转")])
         labels.press(MANEUVER, "左转", 1.0)
-        self.assertEqual(self._feed(labels, range(2, 3)), [("城区", "")])
+        self.assertEqual(self._feed(labels, range(2, 3)), [("平直路", "")])
 
     def test_forgotten_maneuver_times_out_and_is_flagged(self) -> None:
         labels = SessionLabels()
@@ -675,11 +675,11 @@ class LabelTests(unittest.TestCase):
                         sample, labels.on_row(row, row * 48, sample.system_time)
                     )
 
-            labels.press(ENVIRONMENT, "城区", 0.0)
+            labels.press(ENVIRONMENT, "平直路", 0.0)
             write(3)
-            labels.press(ENVIRONMENT, "高速", 1.0)       # 点错了
+            labels.press(ENVIRONMENT, "颠簸", 1.0)       # 点错了
             write(2)
-            self.assertEqual(labels.undo(), "切到 高速")
+            self.assertEqual(labels.undo(), "切到 颠簸")
             write(2)
             labels.finish()
             result = recorder.stop()
@@ -690,15 +690,15 @@ class LabelTests(unittest.TestCase):
             with result.csv_path.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.reader(handle))
             column = rows[0].index("environment")
-            self.assertEqual([row[column] for row in rows[1:]], ["城区"] * 7)
+            self.assertEqual([row[column] for row in rows[1:]], ["平直路"] * 7)
             self.assertEqual(
                 [(s.label, s.first_row, s.last_row) for s in labels.segments()],
-                [("城区", 1, 7)],
+                [("平直路", 1, 7)],
             )
 
     def test_labels_file_lists_segments_with_times(self) -> None:
         labels = SessionLabels()
-        labels.press(ENVIRONMENT, "高速", 0.0)
+        labels.press(ENVIRONMENT, "颠簸", 0.0)
         labels.press(MANEUVER, "急刹", 0.0)
         self._feed(labels, range(1, 3))
         labels.finish()
@@ -708,16 +708,16 @@ class LabelTests(unittest.TestCase):
             with path.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.reader(handle))
         self.assertEqual(rows[0][:4], ["group", "label", "start_time", "end_time"])
-        self.assertEqual([row[1] for row in rows[1:]], ["高速", "急刹"])
+        self.assertEqual([row[1] for row in rows[1:]], ["颠簸", "急刹"])
         self.assertEqual(rows[1][2:4], ["t1", "t2"])
         summary = summarize(labels.segments())
-        self.assertEqual(summary["environment"]["高速"]["segments"], 1)
+        self.assertEqual(summary["environment"]["颠簸"]["segments"], 1)
         self.assertEqual(summary["timed_out"], 0)
 
     def test_label_list_accepts_common_separators(self) -> None:
         self.assertEqual(
-            parse_label_list("城区、高速,拥堵，山路  弯道、城区"),
-            ["城区", "高速", "拥堵", "山路", "弯道"],
+            parse_label_list("颠簸、多弯,拥堵，平直路  颠簸"),
+            ["颠簸", "多弯", "拥堵", "平直路"],
         )
 
 

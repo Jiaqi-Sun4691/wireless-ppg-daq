@@ -97,7 +97,7 @@ def check_layout(app: PPGCollectorApp) -> None:
     assert app.firmware_fqbn_var.get() == AUTO_BOARD_SELECTION
     assert not hasattr(app, "demo_button"), "演示模式应该已经彻底移除"
     # 标注栏：默认标签都在，没采集时一个都点不了。
-    assert "城区" in app.label_buttons["environment"]
+    assert "平直路" in app.label_buttons["environment"]
     assert "左转" in app.label_buttons["maneuver"]
     for buttons in app.label_buttons.values():
         for button in buttons.values():
@@ -157,24 +157,24 @@ def label_start(app: PPGCollectorApp) -> None:
     """采集中：点环境，再开始一个操作。"""
     for button in app.label_buttons["environment"].values():
         assert str(button.cget("state")) == "normal", "采集中标注按钮应该能点"
-    app.label_buttons["environment"]["城区"].invoke()
+    app.label_buttons["environment"]["平直路"].invoke()
     app.label_buttons["maneuver"]["左转"].invoke()
-    assert str(app.label_buttons["environment"]["城区"].cget("style")) == "LabelEnvOn.TButton"
+    assert str(app.label_buttons["environment"]["平直路"].cget("style")) == "LabelEnvOn.TButton"
     assert str(app.label_buttons["maneuver"]["左转"].cget("style")) == "LabelManOn.TButton"
 
 
 def label_mistake(app: PPGCollectorApp) -> None:
-    """再点一次左转结束它；然后误点了高速。"""
+    """再点一次左转结束它；然后误点了颠簸。"""
     app.label_buttons["maneuver"]["左转"].invoke()
     assert app.session_labels.tracks["maneuver"].current is None, "再点一次没有结束操作"
-    app.label_buttons["environment"]["高速"].invoke()
-    assert "高速" in app.label_undo_var.get(), app.label_undo_var.get()
+    app.label_buttons["environment"]["颠簸"].invoke()
+    assert "颠簸" in app.label_undo_var.get(), app.label_undo_var.get()
 
 
 def label_undo(app: PPGCollectorApp) -> None:
-    """撤销误点：环境回到城区。之前按高速写进 CSV 的行，停止时要被改回来。"""
+    """撤销误点：环境回到平直路。之前按颠簸写进 CSV 的行，停止时要被改回来。"""
     app.label_undo_button.invoke()
-    assert app.session_labels.tracks["environment"].current == "城区"
+    assert app.session_labels.tracks["environment"].current == "平直路"
 
 
 def finish_recording(app: PPGCollectorApp, summary: dict) -> None:
@@ -208,14 +208,14 @@ def finish_recording(app: PPGCollectorApp, summary: dict) -> None:
     for row in rows[1:]:
         assert (row[driver_at], row[other_at]) == ("张三", "李四"), f"某行缺姓名：{row}"
 
-    # 标注：环境点下去之后一直是城区，误点的高速被撤销后一行都不剩；
+    # 标注：环境点下去之后一直是平直路，误点的颠簸被撤销后一行都不剩；
     # 左转是中间连续的一段。
     env_at, man_at = rows[0].index("environment"), rows[0].index("maneuver")
     environment = [row[env_at] for row in rows[1:]]
     maneuver = [row[man_at] for row in rows[1:]]
-    assert "高速" not in environment, "撤销掉的高速还留在 CSV 里"
-    first = environment.index("城区")
-    assert set(environment[first:]) == {"城区"}, "环境中途断了"
+    assert "颠簸" not in environment, "撤销掉的颠簸还留在 CSV 里"
+    first = environment.index("平直路")
+    assert set(environment[first:]) == {"平直路"}, "环境中途断了"
     turned = [i for i, value in enumerate(maneuver) if value == "左转"]
     assert turned, "CSV 里没有左转"
     assert turned == list(range(turned[0], turned[-1] + 1)), "左转不是连续的一段"
@@ -226,7 +226,7 @@ def finish_recording(app: PPGCollectorApp, summary: dict) -> None:
     with labels_file.open(encoding="utf-8", newline="") as handle:
         segments = list(csv.DictReader(handle))
     assert [(s["group"], s["label"]) for s in segments] == [
-        ("environment", "城区"), ("maneuver", "左转"),
+        ("environment", "平直路"), ("maneuver", "左转"),
     ], segments
     assert int(segments[1]["start_row"]) == turned[0] + 1
     assert int(segments[1]["end_row"]) == turned[-1] + 1

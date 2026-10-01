@@ -7,6 +7,7 @@ import json
 import re
 
 from .labels import LABELS_SUFFIX
+from .steering import REPORT_SUFFIX
 from .plot import MAPPING_SUFFIX, REBUILT_SUFFIX
 from .protocol import DEVICE_LABELS, FIELD_DEVICE
 
@@ -161,6 +162,16 @@ def read_metadata(folder: Path) -> dict | None:
         return None
 
 
+def update_session_metadata(folder: Path, **fields) -> None:
+    """往已经存在的采集的 session.json 里补字段（比如标注校准的结果）。"""
+    meta = read_metadata(folder) or {}
+    meta.update(fields)
+    path = folder / "session.json"
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
 def scan_sessions(directory: Path) -> list[SessionFile]:
     """List recorded sessions in a folder, newest first."""
     if not directory.is_dir():
@@ -182,7 +193,7 @@ def scan_sessions(directory: Path) -> list[SessionFile]:
     # 根目录下的平铺式旧文件没有这层约束，仍按后缀排除。
     csv_files = [
         path for path in directory.glob("*.csv")
-        if not path.name.endswith((MAPPING_SUFFIX, LABELS_SUFFIX))
+        if not path.name.endswith((MAPPING_SUFFIX, LABELS_SUFFIX, REPORT_SUFFIX))
     ] + [
         path for path in directory.glob("*/*.csv")
         if path.stem == path.parent.name

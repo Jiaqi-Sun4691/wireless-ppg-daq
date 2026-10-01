@@ -37,6 +37,16 @@ from ppg_collector.labels import (
     write_labels_file,
 )
 from ppg_collector.library import scan_sessions
+from ppg_collector.protocol import CSV_COLUMNS
+from ppg_collector.steering import (
+    CALIBRATED_COLUMNS,
+    REPORT_SUFFIX,
+    CalibrationWizard,
+    SteeringCalibration,
+    SteeringTracker,
+    calibrate_labels,
+    recenter,
+)
 from ppg_collector.plot import MAPPING_SUFFIX, REBUILT_SUFFIX
 from ppg_collector.rebuild import (
     FPS as REBUILD_FPS,
@@ -537,6 +547,7 @@ class LibraryTests(unittest.TestCase):
             stem = folder.name
             (folder / f"{stem}{LABELS_SUFFIX}").write_text("group,label\n", encoding="utf-8")
             (folder / "我的笔记_2026-09-19_10-00-00.csv").write_text("a\n", encoding="utf-8")
+            (folder / f"{stem}{REPORT_SUFFIX}").write_text("label\n", encoding="utf-8")
             sessions = scan_sessions(root)
             self.assertEqual([s.csv_path.name for s in sessions], [f"{stem}.csv"])
 
@@ -708,6 +719,186 @@ class LabelTests(unittest.TestCase):
             parse_label_list("城区、高速,拥堵，山路  弯道、城区"),
             ["城区", "高速", "拥堵", "山路", "弯道"],
         )
+
+
+def _rotate(v, k, degrees):
+    import numpy as np
+    t = np.radians(degrees)
+    return v * np.cos(t) + np.cross(k, v) * np.sin(t) + k * (k @ v) * (1 - np.cos(t))
+
+
+class SteeringTests(unittest.TestCase):
+    """方向盘转角：用一个已知装法合成重力读数，看能不能还原回来。"""
+
+    RATE = 1000 / 48
+
+    def setUp(self) -> None:
+        import numpy as np
+        # 9-30 那几趟实测的转向柱方向
+        self.axis = np.array([-0.44, 0.32, 0.84]) / np.linalg.norm([-0.44, 0.32, 0.84])
+        self.center = np.array([0.1, -0.95, 0.25]) / np.linalg.norm([0.1, -0.95, 0.25])
+
+    def accel(self, angles, noise=8.0, seed=0):
+        import numpy as np
+        rng = np.random.default_rng(seed)
+        g = np.array([_rotate(self.center, self.axis, -a) for a in angles]) * 2048
+        return g + rng.normal(0, noise, g.shape)
+
+    def ramp(self, a, b, seconds):
+        import numpy as np
+        return list(np.linspace(a, b, int(seconds * self.RATE)))
+
+    def hold(self, a, seconds):
+        return [a] * int(seconds * self.RATE)
+
+    def sweep(self, left=520, right=510):
+        return (self.hold(0, 3) + self.ramp(0, left, 2) + self.hold(left, 2)
+                + self.ramp(left, -right, 3) + self.hold(-right, 2)
+                + self.ramp(-right, 0, 2) + self.hold(0, 3))
+
+    def turn(self, peak, up=3, keep=2, down=3):
+        return self.ramp(0, peak, up) + self.hold(peak, keep) + self.ramp(peak, 0, down)
+
+    def calibrate(self, **kwargs):
+        wizard = CalibrationWizard()
+        for x, y, z in self.accel(self.sweep(**kwargs)):
+            wizard.feed(x, y, z)
+        return wizard
+
+    def test_wizard_recovers_mounting_and_lock_angles(self) -> None:
+        import numpy as np
+        wizard = self.calibrate()
+        self.assertEqual(wizard.step, "done")
+        calibration = wizard.result
+        self.assertAlmostEqual(calibration.left_lock_deg, 520, delta=3)
+        self.assertAlmostEqual(calibration.right_lock_deg, 510, delta=3)
+        self.assertLess(abs(wizard.return_reading), 3)
+        error = np.degrees(np.arccos(abs(np.dot(calibration.axis, self.axis))))
+        self.assertLess(error, 1.0)
+        self.assertEqual(wizard.warnings, [])
+
+    def test_wizard_warns_when_not_turned_to_full_lock(self) -> None:
+        wizard = self.calibrate(left=120, right=110)
+        self.assertTrue(any("没打满" in w for w in wizard.warnings), wizard.warnings)
+
+    def test_wizard_notices_when_the_wheel_imu_is_silent(self) -> None:
+        wizard = CalibrationWizard()
+        for _ in range(40):
+            wizard.feed(0, 0, 0)
+        self.assertTrue(wizard.no_signal)
+        self.assertEqual(wizard.step, "center")
+
+    def test_wizard_does_not_finish_until_the_wheel_is_back_to_center(self) -> None:
+        wizard = CalibrationWizard()
+        sequence = self.sweep()[: -int(5 * self.RATE)] + self.ramp(-510, -200, 1) + self.hold(-200, 4)
+        for x, y, z in self.accel(sequence):
+            wizard.feed(x, y, z)
+        self.assertEqual(wizard.step, "return")
+
+    def test_calibration_survives_a_round_trip_through_settings(self) -> None:
+        calibration = self.calibrate().result
+        restored = SteeringCalibration.from_dict(calibration.to_dict())
+        self.assertEqual(restored, calibration)
+        self.assertIsNone(SteeringCalibration.from_dict({"axis": [1, 0]}))
+
+    def test_angle_is_absolute_so_a_long_drive_does_not_drift(self) -> None:
+        import numpy as np
+        calibration = self.calibrate().result
+        drive = []
+        for _ in range(20):                       # 20 次转弯夹在直行中间
+            drive += self.hold(0, 20) + self.turn(450)
+        drive += self.hold(0, 20)
+        angle = calibration.angles(self.accel(drive, noise=40, seed=5))
+        truth = np.array(drive)
+        self.assertLess(np.median(np.abs(angle - truth)), 3)
+        tail = truth == 0
+        self.assertLess(abs(np.median(angle[-200:][tail[-200:]])), 3, "开到最后基线漂了")
+
+    def test_a_miscounted_revolution_is_fixed_by_the_next_straight(self) -> None:
+        import numpy as np
+        straight = int(10 * self.RATE)
+        # 第二段直行被数成了 +360°（数错一圈），中间夹着一次真实的 400° 转弯
+        turn = np.array(self.turn(400))
+        angle = np.concatenate([np.zeros(straight), turn, np.full(straight, 360.0)])
+        wrapped = (angle + 180) % 360 - 180
+        fixed = recenter(angle, wrapped)
+        self.assertLess(np.max(np.abs(fixed[-straight:])), 1)
+        self.assertAlmostEqual(float(np.max(fixed[straight:straight + len(turn)])), 400, delta=1)
+
+    def test_live_tracker_follows_the_wheel(self) -> None:
+        calibration = self.calibrate().result
+        tracker = SteeringTracker(calibration)
+        for x, y, z in self.accel(self.hold(0, 2) + self.ramp(0, -300, 2) + self.hold(-300, 1)):
+            reading = tracker.update(x, y, z)
+        self.assertAlmostEqual(reading, -300, delta=5)
+
+    def _drive_csv(self, folder: Path) -> tuple[Path, dict, list[str]]:
+        plan, truth = [], {}
+
+        def add(name, sequence):
+            truth[name] = (len(plan), len(plan) + len(sequence) - 1)
+            plan.extend(sequence)
+
+        add("直1", self.hold(0, 10)); add("左转", self.turn(450)); add("直2", self.hold(0, 10))
+        add("右转", self.turn(-420)); add("直3", self.hold(0, 10))
+        add("左变道", self.ramp(0, 40, 1.5) + self.ramp(40, 0, 1.5)); add("直4", self.hold(0, 10))
+        add("漏标", self.turn(-380)); add("直5", self.hold(0, 8))
+        manual = [""] * len(plan)
+
+        def label(name, segment, start_lag, end_lag):
+            first, last = truth[segment]
+            for i in range(first + int(start_lag * self.RATE), last + int(end_lag * self.RATE) + 1):
+                manual[i] = name
+
+        label("左转", "左转", 1.0, 1.5)       # 晚按 1 秒、晚结束 1.5 秒
+        label("左转", "右转", 0.8, 0.5)       # 实际是右转，按成了左转
+        label("左变道", "左变道", 0.5, 0.5)
+        path = folder / "drive.csv"
+        columns = list(CSV_COLUMNS)
+        at = {name: i for i, name in enumerate(columns)}
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(columns)
+            for i, (a, m) in enumerate(zip(self.accel(plan, noise=40, seed=3), manual)):
+                row = [""] * len(columns)
+                row[at["timestamp(ms)"]] = i * 48
+                for key, value in zip(("wheel_ax", "wheel_ay", "wheel_az"), a):
+                    row[at[key]] = f"{value:.0f}"
+                row[at["system_time"]] = f"t{i}"
+                row[at["maneuver"]] = m
+                writer.writerow(row)
+        return path, truth, manual
+
+    def test_label_calibration_snaps_flags_and_reports(self) -> None:
+        calibration = self.calibrate().result
+        with tempfile.TemporaryDirectory() as temporary:
+            path, truth, manual = self._drive_csv(Path(temporary))
+            report = calibrate_labels(path, calibration)
+
+            by_status = {(c.label, c.status.split("：")[0]) for c in report.checks}
+            self.assertIn(("左转", "已对齐"), by_status)
+            self.assertIn(("左转", "方向不符"), by_status)
+            self.assertIn(("左变道", "原样保留"), by_status)
+
+            aligned = report.aligned[0]
+            first, last = truth["左转"]
+            self.assertLess(abs(aligned.new_first - first) / self.RATE, 0.3)
+            self.assertLess(abs(aligned.new_last - last) / self.RATE, 0.3)
+            # 按反方向的那次有人标过，不能再算成漏标；真正没标的那次要报出来。
+            self.assertEqual(len(report.missed), 1)
+            self.assertLess(report.missed[0].peak_deg, -300)
+
+            with path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.reader(handle))
+            header = rows[0]
+            self.assertEqual(header[-2:], list(CALIBRATED_COLUMNS))
+            self.assertEqual([r[header.index("maneuver")] for r in rows[1:]], manual,
+                             "原始标注被改了")
+            self.assertTrue(report.report_path.is_file())
+
+            calibrate_labels(path, calibration)          # 再跑一次：列是替换，不是越加越多
+            with path.open(encoding="utf-8", newline="") as handle:
+                self.assertEqual(len(next(csv.reader(handle))), len(header))
 
 
 class SettingsTests(unittest.TestCase):

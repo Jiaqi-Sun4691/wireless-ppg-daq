@@ -37,7 +37,7 @@ import os
 import signal
 import subprocess
 
-from .library import SessionFile, scan_sessions
+from .library import SessionFile, scan_sessions, update_session_metadata
 from . import __version__
 from .plot import (
     PLOT_WINDOW,
@@ -60,6 +60,12 @@ from .labels import (
 )
 from .protocol import LABEL_COLUMNS
 from .rebuild import Cancelled, rebuild_session
+from .steering import (
+    CalibrationWizard,
+    SteeringCalibration,
+    SteeringTracker,
+    calibrate_labels,
+)
 from .recorder import SessionRecorder, configure_ffmpeg
 from .serial_io import ReplayWorker, SerialEvent, SerialWorker, available_ports
 from .settings import AppSettings, load_settings, save_settings
@@ -428,6 +434,16 @@ class PPGCollectorApp:
             value="、".join(self.settings.environment_labels)
         )
         self.maneuver_labels_var = tk.StringVar(value="、".join(self.settings.maneuver_labels))
+        # 方向盘：校准参数、实时读数、校准向导（只在向导窗口开着时存在）。
+        self.steering_calibration = SteeringCalibration.from_dict(
+            self.settings.steering_calibration
+        )
+        self.steering_tracker = (
+            SteeringTracker(self.steering_calibration) if self.steering_calibration else None
+        )
+        self.steering_var = tk.StringVar(value="")
+        self.calibration_wizard: CalibrationWizard | None = None
+        self.calibration_window: tk.Toplevel | None = None
 
         self._configure_styles()
         self._build_ui()
@@ -745,7 +761,21 @@ class PPGCollectorApp:
             command=self._undo_label,
             state="disabled",
         )
-        self.label_undo_button.grid(row=0, column=1, sticky="e")
+        self.label_undo_button.grid(row=0, column=3, sticky="e")
+        tk.Label(
+            footer,
+            textvariable=self.steering_var,
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=("Helvetica Neue", 11),
+        ).grid(row=0, column=1, sticky="e", padx=(12, 8))
+        self.steering_button = ttk.Button(
+            footer,
+            text="校准方向盘",
+            style="Secondary.TButton",
+            command=self._open_steering_calibration,
+        )
+        self.steering_button.grid(row=0, column=2, sticky="e", padx=(0, 8))
         self._rebuild_label_buttons()
         self._set_label_bar_enabled(False)
 
@@ -843,6 +873,220 @@ class PPGCollectorApp:
         hint = labels.undo_hint
         self.label_undo_var.set(f"撤销：{hint}" if hint else "撤销")
         self.label_undo_button.configure(state="normal" if hint else "disabled")
+
+    # ---- 方向盘校准 ----
+
+    @staticmethod
+    def _degrees(value: float) -> str:
+        """-0.4 四舍五入成 0 时别显示成"-0°"。"""
+        rounded = int(round(value))
+        return f"{rounded:+d}°" if rounded else "0°"
+
+    def _refresh_steering_readout(self) -> None:
+        calibration = self.steering_calibration
+        recording = self.recorder.active
+        self.steering_button.configure(
+            state="disabled" if recording or not self.connected or self.calibration_window else "normal",
+            text="重新校准" if calibration else "校准方向盘",
+        )
+        if calibration is None:
+            self.steering_var.set("方向盘未校准")
+            return
+        when = calibration.calibrated_at[5:16].replace("T", " ")
+        stale = calibration.calibrated_date != datetime.now().strftime("%Y-%m-%d")
+        angle = self.steering_tracker.angle if self.steering_tracker else None
+        reading = "—" if angle is None or not self.connected else self._degrees(angle)
+        note = f"{when} 校准" + ("，板子动过请重校" if stale else "")
+        self.steering_var.set(f"方向盘 {reading}（{note}）")
+
+    def _open_steering_calibration(self) -> None:
+        if self.recorder.active:
+            messagebox.showinfo("正在采集", "校准要在停车、没采集的时候做。")
+            return
+        if not self.connected:
+            messagebox.showinfo("没有连接", "先连接 Master，校准要用方向盘那块板的实时数据。")
+            return
+        if self.calibration_window is not None:
+            self.calibration_window.lift()
+            return
+        self.calibration_wizard = CalibrationWizard()
+        window = tk.Toplevel(self.root)
+        window.title("方向盘校准")
+        window.configure(bg=COLORS["surface"], padx=28, pady=22)
+        window.resizable(False, False)
+        window.transient(self.root)
+        window.protocol("WM_DELETE_WINDOW", self._close_steering_calibration)
+        self.calibration_window = window
+
+        self.calibration_step_var = tk.StringVar()
+        self.calibration_prompt_var = tk.StringVar()
+        self.calibration_status_var = tk.StringVar()
+        self.calibration_result_var = tk.StringVar()
+        tk.Label(window, textvariable=self.calibration_step_var, bg=COLORS["surface"],
+                 fg=COLORS["muted"], font=("Helvetica Neue", 11)).pack(anchor="w")
+        tk.Label(window, textvariable=self.calibration_prompt_var, bg=COLORS["surface"],
+                 fg=COLORS["navy"], font=("Helvetica Neue", 24, "bold")).pack(anchor="w", pady=(4, 12))
+        self.calibration_progress = ttk.Progressbar(window, length=420, maximum=100)
+        self.calibration_progress.pack(anchor="w")
+        tk.Label(window, textvariable=self.calibration_status_var, bg=COLORS["surface"],
+                 fg=COLORS["text"], font=("Helvetica Neue", 12)).pack(anchor="w", pady=(8, 0))
+        self.calibration_result_label = tk.Label(
+            window, textvariable=self.calibration_result_var, bg=COLORS["surface"],
+            fg=COLORS["text"], font=("Helvetica Neue", 12), justify="left", wraplength=440,
+        )
+        self.calibration_result_label.pack(anchor="w", pady=(10, 0))
+        tk.Label(
+            window,
+            text="每一步停住 1～2 秒，程序会自动进入下一步。车要停稳，挂 P 档或拉手刹。",
+            bg=COLORS["surface"], fg=COLORS["muted"], font=("Helvetica Neue", 10),
+        ).pack(anchor="w", pady=(14, 0))
+        buttons = tk.Frame(window, bg=COLORS["surface"])
+        buttons.pack(anchor="e", pady=(16, 0), fill="x")
+        self.calibration_save_button = ttk.Button(
+            buttons, text="保存校准", style="Primary.TButton",
+            command=self._save_steering_calibration, state="disabled",
+        )
+        self.calibration_save_button.pack(side="right")
+        ttk.Button(buttons, text="重来", style="Secondary.TButton",
+                   command=self._restart_steering_calibration).pack(side="right", padx=8)
+        ttk.Button(buttons, text="取消", style="Secondary.TButton",
+                   command=self._close_steering_calibration).pack(side="right")
+        self._refresh_calibration_window()
+
+    def _refresh_calibration_window(self) -> None:
+        wizard = self.calibration_wizard
+        if wizard is None or self.calibration_window is None:
+            return
+        self.calibration_step_var.set(
+            "完成" if wizard.step == "done" else f"第 {wizard.step_number} 步 / 共 4 步"
+        )
+        self.calibration_prompt_var.set(wizard.PROMPTS[wizard.step])
+        self.calibration_progress.configure(value=wizard.hold_progress * 100)
+        if wizard.no_signal:
+            status = "收不到方向盘那块板的数据。看一下采集页 Wheel 卡片是不是在线。"
+        elif wizard.step == "done":
+            status = ""
+        elif wizard.step == "center":
+            # 第一步没完成就开始转，后面每一步都会错位，所以这一步要说得特别清楚。
+            status = ("保持不动，正在记录回正位置……" if wizard.still_rows
+                      else "别动，等进度条走满再开始转")
+        elif wizard.path_deg < 90:
+            status = "转动中……" if wizard.still_rows == 0 else "等你转方向盘"
+        else:
+            status = "保持住……" if wizard.still_rows else "转动中……"
+        self.calibration_status_var.set(status)
+        if wizard.step == "done" and wizard.result is not None:
+            result = wizard.result
+            lines = [
+                f"左打满 {result.left_lock_deg:.0f}°，右打满 {result.right_lock_deg:.0f}°，"
+                f"回正读数 {self._degrees(wizard.return_reading)}"
+            ]
+            if wizard.warnings:
+                lines += ["", *[f"⚠ {w}" for w in wizard.warnings], "", "建议点「重来」。"]
+            else:
+                lines += ["", "✓ 校准良好。保存后，之后每次采集都会记下这次校准。"
+                          "板子重新装过就要再校一次。"]
+            self.calibration_result_var.set("\n".join(lines))
+            self.calibration_result_label.configure(
+                fg=COLORS["error"] if wizard.warnings else COLORS["good"]
+            )
+            self.calibration_save_button.configure(state="normal")
+        else:
+            self.calibration_result_var.set("")
+            self.calibration_save_button.configure(state="disabled")
+
+    def _restart_steering_calibration(self) -> None:
+        self.calibration_wizard = CalibrationWizard()
+        self._refresh_calibration_window()
+
+    def _close_steering_calibration(self) -> None:
+        self.calibration_wizard = None
+        if self.calibration_window is not None:
+            self.calibration_window.destroy()
+            self.calibration_window = None
+        self._refresh_steering_readout()
+
+    def _save_steering_calibration(self) -> None:
+        wizard = self.calibration_wizard
+        if wizard is None or wizard.result is None:
+            return
+        self.steering_calibration = wizard.result
+        self.steering_tracker = SteeringTracker(wizard.result)
+        self.settings.steering_calibration = wizard.result.to_dict()
+        try:
+            save_settings(self.settings)
+        except OSError as exc:
+            messagebox.showerror("校准没有保存", str(exc))
+            return
+        self._log(
+            f"方向盘已校准：左打满 {wizard.result.left_lock_deg:.0f}°，"
+            f"右打满 {wizard.result.right_lock_deg:.0f}°。"
+        )
+        self.footer_var.set("方向盘已校准。之后的采集都会记下这次校准。")
+        self._close_steering_calibration()
+
+    def _calibration_note(self) -> str:
+        calibration = self.steering_calibration
+        if calibration is None:
+            return "⚠ 方向盘还没校准：转弯标注事后没法自动校准。"
+        if calibration.calibrated_date != datetime.now().strftime("%Y-%m-%d"):
+            return (f"⚠ 方向盘上次校准是 {calibration.calibrated_date}。"
+                    "今天板子重新装过的话，请先点「重新校准」。")
+        return f"方向盘已校准（今天 {calibration.calibrated_at[11:16]}）。"
+
+    def _calibrate_selected_session(self) -> None:
+        """按方向盘的真实动作校准这次采集的转弯标注。"""
+        session = self._selected_session()
+        if session is None:
+            return
+        if self.recorder.active and session.csv_path == self.recorder.csv_path:
+            messagebox.showinfo("正在采集", "这一次还在采集中，停止保存之后再校准。")
+            return
+        calibration = SteeringCalibration.from_dict((session.meta or {}).get("steering_calibration"))
+        source = "这次采集时记录的校准"
+        if calibration is None:
+            saved = self.steering_calibration
+            if saved is None:
+                messagebox.showinfo(
+                    "还没有方向盘校准",
+                    "这次采集没有记录方向盘校准，电脑上也没保存过。\n\n"
+                    "先在采集页点「校准方向盘」做一次。",
+                )
+                return
+            if not messagebox.askyesno(
+                "这次采集没有记录校准",
+                f"这次采集的时候还没有做方向盘校准。\n\n"
+                f"要用 {saved.calibrated_date} 的校准试试吗？如果中间板子重新装过，结果会不对。",
+            ):
+                return
+            calibration, source = saved, f"{saved.calibrated_date} 的校准"
+        try:
+            report = calibrate_labels(session.csv_path, calibration)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("没法校准", str(exc))
+            return
+        summary = report.summary()
+        try:
+            update_session_metadata(
+                session.folder,
+                label_calibration={
+                    "calibrated_at": datetime.now().isoformat(timespec="seconds"),
+                    "steering_calibration": source,
+                    "aligned": len(report.aligned),
+                    "checks": len(report.checks),
+                    "possibly_missed": len(report.missed),
+                },
+            )
+        except OSError:
+            pass
+        self._log(f"校准标注（用{source}）：{summary.replace(chr(10), '；')}")
+        messagebox.showinfo(
+            "校准标注完成",
+            f"{summary}\n\n逐段明细：{report.report_path.name}\n\n"
+            "CSV 末尾加了两列：steering_deg（方向盘转角，左正右负）和 "
+            "maneuver_calibrated（校准后的操作标签）。原来的 maneuver 列没动。",
+        )
+        self._refresh_files_list()
 
     def _play_label_sound(self) -> None:
         # 不受「故障提示音」开关管：这一声是告诉副驾"操作被自动结束了"，
@@ -1235,6 +1479,9 @@ class PPGCollectorApp:
         self.files_menu.add_command(
             label="生成波形录屏", command=self._rebuild_selected_session
         )
+        self.files_menu.add_command(
+            label="校准标注", command=self._calibrate_selected_session
+        )
         self.files_menu.add_separator()
         self.files_menu.add_command(label="删除这次采集", command=self._delete_selected_session)
         # macOS 上右键落在 Button-2 还是 Button-3 取决于 Tk 版本和鼠标，
@@ -1286,6 +1533,14 @@ class PPGCollectorApp:
             state="disabled",
         )
         self.files_rebuild_button.grid(row=0, column=4, padx=6)
+        self.files_calibrate_button = ttk.Button(
+            actions,
+            text="校准标注",
+            style="Secondary.TButton",
+            command=self._calibrate_selected_session,
+            state="disabled",
+        )
+        self.files_calibrate_button.grid(row=0, column=5, padx=6)
         self.files_delete_button = ttk.Button(
             actions,
             text="删除这次采集",
@@ -1293,7 +1548,7 @@ class PPGCollectorApp:
             command=self._delete_selected_session,
             state="disabled",
         )
-        self.files_delete_button.grid(row=0, column=5, padx=(18, 0))
+        self.files_delete_button.grid(row=0, column=6, padx=(18, 0))
 
         tk.Label(
             page,
@@ -1341,8 +1596,9 @@ class PPGCollectorApp:
         FILES_MENU_VIDEO,
         FILES_MENU_REBUILT_PLAY,
         FILES_MENU_REBUILD,
+        FILES_MENU_CALIBRATE,
         FILES_MENU_DELETE,
-    ) = 0, 1, 2, 3, 4, 6
+    ) = 0, 1, 2, 3, 4, 5, 7
 
     def _update_files_menu(self) -> None:
         sessions = self._selected_sessions()
@@ -1360,6 +1616,10 @@ class PPGCollectorApp:
         self.files_menu.entryconfigure(
             self.FILES_MENU_REBUILD,
             state="normal" if self._can_rebuild(sessions) else "disabled",
+        )
+        self.files_menu.entryconfigure(
+            self.FILES_MENU_CALIBRATE,
+            state="normal" if self._can_calibrate(sessions) else "disabled",
         )
         self.files_menu.entryconfigure(
             self.FILES_MENU_DELETE,
@@ -1388,6 +1648,16 @@ class PPGCollectorApp:
         )
         self.files_rebuild_button.configure(
             state="normal" if self._can_rebuild(sessions) else "disabled"
+        )
+        self.files_calibrate_button.configure(
+            state="normal" if self._can_calibrate(sessions) else "disabled"
+        )
+
+    @staticmethod
+    def _can_calibrate(sessions: list[SessionFile]) -> bool:
+        # 要有方向盘数据和操作标注列；没标注的旧采集也能跑，只是只会报"可能漏标"。
+        return len(sessions) == 1 and all(
+            column in sessions[0].columns for column in ("wheel_ax", "maneuver")
         )
 
     def _refresh_files_list(self) -> None:
@@ -2747,6 +3017,12 @@ class PPGCollectorApp:
             self.console_text.configure(state="disabled")
 
     def _handle_sample(self, sample: DataSample, now: float) -> None:
+        wheel = (sample.wheel_ax, sample.wheel_ay, sample.wheel_az)
+        if self.steering_tracker is not None:
+            self.steering_tracker.update(*wheel)
+        if self.calibration_wizard is not None:
+            if self.calibration_wizard.feed(*wheel) or len(self.calibration_wizard.samples) % 4 == 0:
+                self._refresh_calibration_window()
         self.last_sample = sample
         self.last_sample_monotonic = now
         self.total_samples += 1
@@ -2811,6 +3087,7 @@ class PPGCollectorApp:
         self._check_device_alerts(now)
         if self.session_labels is not None:
             self._refresh_label_bar(now)
+        self._refresh_steering_readout()
 
         rate = self._sample_rate(now)
         self.rate_var.set(f"{rate:.1f} Hz")
@@ -3177,6 +3454,7 @@ class PPGCollectorApp:
                 "没有填驾驶者",
                 "这次采集没有填写驾驶者姓名。\n\n"
                 "不同人的驾驶风格本身可能就是要区分的特征，事后很难补记。\n\n"
+                + self._calibration_note() + "\n\n"
                 "仍要继续吗？",
             ):
                 self.notebook.select(self.capture_tab)
@@ -3188,7 +3466,8 @@ class PPGCollectorApp:
                 lines.append(f"备注：{note}")
             if not messagebox.askyesno(
                 "确认本次采集对象",
-                "\n".join(lines) + "\n\n姓名会写进 CSV，采集开始后不能修改。\n确认无误，开始采集？",
+                "\n".join(lines) + "\n\n姓名会写进 CSV，采集开始后不能修改。\n\n"
+                + self._calibration_note() + "\n\n确认无误，开始采集？",
             ):
                 self.notebook.select(self.capture_tab)
                 self.driver_entry.focus_set()
@@ -3221,6 +3500,10 @@ class PPGCollectorApp:
                 self.figure,
                 selected_devices=selected_devices,
                 metadata={
+                    # 校准参数跟着这次采集走，事后校准标注用的就是它。
+                    "steering_calibration": (
+                        self.steering_calibration.to_dict() if self.steering_calibration else None
+                    ),
                     "driver": self.driver_var.get().strip(),
                     "other": self.other_person_var.get().strip(),
                     "note": self.session_note_var.get().strip(),

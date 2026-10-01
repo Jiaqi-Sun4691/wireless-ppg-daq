@@ -32,6 +32,8 @@ class AppSettings:
     maneuver_labels: list[str] = field(
         default_factory=lambda: list(DEFAULT_MANEUVER_LABELS)
     )
+    # 方向盘校准：装一次板子校一次，同一天的几趟采集共用。
+    steering_calibration: dict | None = None
 
 
 def settings_path() -> Path:

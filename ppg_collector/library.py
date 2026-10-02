@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import re
 
+from .ambient import AMBIENT_SUFFIX
 from .labels import LABELS_SUFFIX
 from .steering import REPORT_SUFFIX
 from .plot import MAPPING_SUFFIX, REBUILT_SUFFIX
@@ -193,7 +194,7 @@ def scan_sessions(directory: Path) -> list[SessionFile]:
     # 根目录下的平铺式旧文件没有这层约束，仍按后缀排除。
     csv_files = [
         path for path in directory.glob("*.csv")
-        if not path.name.endswith((MAPPING_SUFFIX, LABELS_SUFFIX, REPORT_SUFFIX))
+        if not path.name.endswith((MAPPING_SUFFIX, LABELS_SUFFIX, REPORT_SUFFIX, AMBIENT_SUFFIX))
     ] + [
         path for path in directory.glob("*/*.csv")
         if path.stem == path.parent.name

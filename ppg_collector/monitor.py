@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import time
 
+from .ambient import HIGH_RAIL, LOW_RAIL
 from .protocol import (
     DataSample,
     FLAG_BATTERY_VALID,
@@ -338,7 +339,8 @@ class HealthMonitor:
             return None
 
         ppg = [value[0] for value in values] if node_id in ("finger", "wrist", "other") else []
-        if ppg and (all(value <= 5 for value in ppg) or all(value >= 4090 for value in ppg)):
+        # 顶部饱和不是 4095：运放到不了 ADC 满量程，实测平台在 3313～3394。
+        if ppg and (all(value <= LOW_RAIL for value in ppg) or all(value >= HIGH_RAIL for value in ppg)):
             return (HealthLevel.ERROR, "PPG 达到量程边界")
 
         stale_components: list[str] = []

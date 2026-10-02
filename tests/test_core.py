@@ -7,6 +7,23 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import numpy as np
+
+from ppg_collector.ambient import (
+    AMBIENT_FILE_COLUMNS,
+    AMBIENT_SUFFIX,
+    CALIBRATION_SOURCE,
+    HANDS_OFF_LABEL,
+    HIGH_RAIL,
+    TOO_SHORT_NOTE,
+    AmbientMeasurement,
+    LightCheck,
+    light_metrics,
+    lift_jump,
+    measure_hands_off,
+    saturation_summary,
+    write_ambient_file,
+)
 from ppg_collector.firmware import (
     AUTO_BOARD_SELECTION,
     BOARD_PROFILES,
@@ -32,6 +49,7 @@ from ppg_collector.labels import (
     MANEUVER_TIMEOUT_S,
     PAD_ROWS,
     SessionLabels,
+    Segment,
     parse_label_list,
     rewrite_label_columns,
     summarize,
@@ -274,6 +292,17 @@ class MonitorTests(unittest.TestCase):
         monitor.update_sample(changed, monotonic_now=2.6)
         self.assertEqual(monitor.nodes["finger"].link_text, "数据更新中")
         self.assertEqual(monitor.nodes["finger"].change_age_ms, 0)
+
+    def test_ppg_pinned_at_top_plateau_counts_as_saturated(self) -> None:
+        # 运放到不了 4095，顶部平台在 3313～3394。原来按 ≥4090 判，贴顶永远报不出来。
+        monitor = HealthMonitor(flat_seconds=1.0)
+        sample = parse_serial_line(SAMPLE_LINE).payload
+        for index in range(25):
+            pinned = replace(sample, finger=3340 + index % 2)
+            monitor.update_sample(pinned, monotonic_now=1.0 + index * 0.06)
+        monitor.refresh(monotonic_now=2.5)
+        self.assertEqual(monitor.nodes["finger"].sensor_text, "PPG 达到量程边界")
+        self.assertEqual(monitor.nodes["finger"].level, HealthLevel.ERROR)
 
     def test_wrist_ppg_and_imu_have_independent_update_timers(self) -> None:
         monitor = HealthMonitor(flat_seconds=1.0)
@@ -549,6 +578,7 @@ class LibraryTests(unittest.TestCase):
             (folder / f"{stem}{LABELS_SUFFIX}").write_text("group,label\n", encoding="utf-8")
             (folder / "我的笔记_2026-09-19_10-00-00.csv").write_text("a\n", encoding="utf-8")
             (folder / f"{stem}{REPORT_SUFFIX}").write_text("label\n", encoding="utf-8")
+            (folder / f"{stem}{AMBIENT_SUFFIX}").write_text("source\n", encoding="utf-8")
             sessions = scan_sessions(root)
             self.assertEqual([s.csv_path.name for s in sessions], [f"{stem}.csv"])
 
@@ -995,6 +1025,141 @@ class SteeringTests(unittest.TestCase):
             calibrate_labels(path, calibration)          # 再跑一次：列是替换，不是越加越多
             with path.open(encoding="utf-8", newline="") as handle:
                 self.assertEqual(len(next(csv.reader(handle))), len(header))
+
+
+RATE = 1000 / 48
+
+
+def covered(seconds: float, start: float = 0.0) -> list[float]:
+    """握着：1900 上下 350 的脉搏，1.2 Hz。"""
+    t = start + np.arange(int(seconds * RATE)) / RATE
+    return list(1900 + 350 * np.sin(2 * np.pi * 1.2 * t))
+
+
+def lifted(seconds: float) -> list[float]:
+    """抬手：先冲到顶部平台贴住约 0.7 秒，再慢慢回到中间；之后光线稳定，只剩小噪声。"""
+    t = np.arange(int(seconds * RATE)) / RATE
+    rng = np.random.default_rng(1)
+    return list(np.minimum(3390, 1900 + 6000 * np.exp(-t / 0.5)) + rng.normal(0, 15, len(t)))
+
+
+def segment(first: int, last: int, timed_out: bool = False) -> Segment:
+    return Segment(MANEUVER, HANDS_OFF_LABEL, first, last, first * 48, last * 48,
+                   "2026-10-02 10:00:00", "2026-10-02 10:00:09", timed_out)
+
+
+class AmbientTests(unittest.TestCase):
+    def test_both_rails_count_as_saturated(self) -> None:
+        metrics = light_metrics([0, 3, 1800, HIGH_RAIL + 10, 3390, 2000])
+        self.assertAlmostEqual(metrics.saturated_pct, 66.7)
+
+    def test_lift_jump_keeps_direction(self) -> None:
+        up = lift_jump(covered(2), lifted(3))
+        self.assertGreater(up.delta, 1000)
+        self.assertAlmostEqual(up.rail_seconds, 0.7, delta=0.15)
+        down = lift_jump([2000] * 42, [2000, 900, 0, 0, 0, 600])
+        self.assertEqual(down.delta, -2000)
+        self.assertIn("往下", down.describe())
+
+    def test_hands_off_segment_measured_from_csv_rows(self) -> None:
+        # 握着 15 秒 → 抬手 9 秒 → 握着 5 秒。人点按钮晚 1 秒，时间段又往前补了半秒，
+        # 所以时间段起点在抬手后约 0.5 秒。
+        finger = covered(15) + lifted(9) + covered(5, start=24)
+        lift_row = int(15 * RATE) + 1
+        first, last = lift_row + int(0.5 * RATE), lift_row + int(9.5 * RATE)
+        [measured] = measure_hands_off(finger, [segment(first, last)])
+        self.assertGreater(measured.jump.delta, 1000)
+        self.assertGreater(measured.jump.rail_seconds, 0.4)
+        # 跳变过去以后光线稳定：不饱和、摆幅小；握着的时候是脉搏，摆幅大。
+        self.assertEqual(measured.exposed.saturated_pct, 0)
+        self.assertLess(measured.exposed.swing, 100)
+        self.assertEqual(measured.covered.saturated_pct, 0)
+        self.assertGreater(measured.covered.swing, 500)
+        self.assertEqual(measured.note, "")
+
+    def test_short_hands_off_only_gets_the_jump(self) -> None:
+        finger = covered(15) + lifted(2) + covered(5)
+        lift_row = int(15 * RATE) + 1
+        [measured] = measure_hands_off(finger, [segment(lift_row, lift_row + int(2.5 * RATE))])
+        self.assertIsNone(measured.exposed)
+        self.assertIsNotNone(measured.jump)
+        self.assertEqual(measured.note, TOO_SHORT_NOTE)
+
+    def test_covered_reference_skips_the_previous_hands_off(self) -> None:
+        # 两次手离开挨得很近：第二次的"握着"对照不能把第一次没盖住的那几秒算进去。
+        saturated_burst = [3390.0] * int(4 * RATE)
+        finger = covered(12) + saturated_burst + covered(6, start=16) + lifted(6)
+        first_off = (int(12 * RATE) + 1, int(16 * RATE))
+        second_start = int(22 * RATE) + 1
+        segments = [segment(*first_off), segment(second_start + 10, len(finger))]
+        second = measure_hands_off(finger, segments)[1]
+        self.assertEqual(second.covered.saturated_pct, 0)
+
+    def test_light_check_walks_through_lift_and_return(self) -> None:
+        check = LightCheck()
+        for value in covered(3):
+            check.feed(int(value))
+        self.assertTrue(check.ready_to_start)
+        check.start()
+        steps = []
+        stream = lifted(8.5) + covered(9)
+        for value in stream:
+            if check.feed(int(value)):
+                steps.append(check.step)
+        self.assertEqual(steps, ["on", "done"])
+        self.assertGreater(check.jump.delta, 1000)
+        self.assertEqual(check.exposed.saturated_pct, 0)
+        self.assertGreater(check.covered.swing, 500)
+        self.assertEqual(check.warnings, [])
+        result = check.result("2026-10-02 10:00:00", "2026-10-02 10:00:16")
+        self.assertEqual(result.source, CALIBRATION_SOURCE)
+        self.assertIsNone(result.start_row)
+
+    def test_light_check_warns_when_holding_still_saturates(self) -> None:
+        check = LightCheck()
+        for value in covered(2):
+            check.feed(int(value))
+        check.start()
+        # 放回去以后还是动不动就贴顶：漏光。
+        leaky = [3390 if i % 3 == 0 else 1900 for i in range(int(8 * RATE))]
+        for value in lifted(8) + leaky + [1900] * 40:
+            check.feed(int(value))
+        self.assertEqual(check.step, "done")
+        self.assertTrue(check.warnings)
+        self.assertIn("漏", check.warnings[0])
+
+    def test_light_check_notices_missing_finger_board(self) -> None:
+        check = LightCheck()
+        for _ in range(60):
+            check.feed(0)
+        self.assertTrue(check.no_signal)
+
+    def test_ambient_file_and_session_round_trip(self) -> None:
+        finger = covered(15) + lifted(9) + covered(5, start=24)
+        lift_row = int(15 * RATE) + 1
+        hands_off = measure_hands_off(finger, [segment(lift_row + 10, lift_row + 198, timed_out=True)])
+        check = LightCheck()
+        for value in covered(2):
+            check.feed(int(value))
+        check.start()
+        for value in lifted(8.5) + covered(9):
+            check.feed(int(value))
+        calibration = check.result("2026-10-02 09:50:00", "2026-10-02 09:50:16")
+        self.assertEqual(AmbientMeasurement.from_dict(calibration.to_dict()), calibration)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"x{AMBIENT_SUFFIX}"
+            write_ambient_file(path, [calibration, *hands_off])
+            with path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+        self.assertEqual(list(rows[0]), list(AMBIENT_FILE_COLUMNS))
+        self.assertEqual([r["source"] for r in rows], [CALIBRATION_SOURCE, HANDS_OFF_LABEL])
+        self.assertEqual(rows[0]["start_row"], "")
+        self.assertEqual(int(rows[1]["start_row"]), lift_row + 10)
+        self.assertIn("超时", rows[1]["note"])
+
+    def test_saturation_summary_per_channel(self) -> None:
+        summary = saturation_summary({"finger": [0, 1900, 3390, 2000], "wrist": [1900] * 4})
+        self.assertEqual(summary, {"finger": 50.0, "wrist": 0.0})
 
 
 class SettingsTests(unittest.TestCase):

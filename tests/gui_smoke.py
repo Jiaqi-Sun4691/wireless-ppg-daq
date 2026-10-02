@@ -31,6 +31,7 @@ os.environ.setdefault("MPLCONFIGDIR", str(PROJECT_DIRECTORY / ".matplotlib_cache
 from ppg_collector import app as app_module  # noqa: E402
 from ppg_collector.app import PPGCollectorApp  # noqa: E402
 from ppg_collector.firmware import AUTO_BOARD_SELECTION  # noqa: E402
+from ppg_collector.labels import PAD_ROWS  # noqa: E402
 from ppg_collector.protocol import DATA_COLUMNS  # noqa: E402
 
 
@@ -225,11 +226,15 @@ def finish_recording(app: PPGCollectorApp, summary: dict) -> None:
     assert labels_file.is_file(), "标注时间段表没有写出来"
     with labels_file.open(encoding="utf-8", newline="") as handle:
         segments = list(csv.DictReader(handle))
-    assert [(s["group"], s["label"]) for s in segments] == [
-        ("environment", "平直路"), ("maneuver", "左转"),
-    ], segments
-    assert int(segments[1]["start_row"]) == turned[0] + 1
-    assert int(segments[1]["end_row"]) == turned[-1] + 1
+    by_group = {s["group"]: s for s in segments}
+    assert len(segments) == 2 and by_group["environment"]["label"] == "平直路" \
+        and by_group["maneuver"]["label"] == "左转", segments
+    maneuver = by_group["maneuver"]
+    assert int(maneuver["start_row"]) == turned[0] + 1
+    assert int(maneuver["end_row"]) == turned[-1] + 1
+    # 环境和左转是同一下点的：左转往前多标半秒，环境不补。
+    assert int(by_group["environment"]["start_row"]) - int(maneuver["start_row"]) == PAD_ROWS, \
+        "操作没有往前多标半秒"
     meta = json.loads((session_directory / "session.json").read_text(encoding="utf-8"))
     assert meta["labels"]["maneuver"]["左转"]["segments"] == 1, meta.get("labels")
     for buttons in app.label_buttons.values():

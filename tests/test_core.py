@@ -30,6 +30,7 @@ from ppg_collector.labels import (
     LABELS_SUFFIX,
     MANEUVER,
     MANEUVER_TIMEOUT_S,
+    PAD_ROWS,
     SessionLabels,
     parse_label_list,
     rewrite_label_columns,
@@ -622,15 +623,75 @@ class LabelTests(unittest.TestCase):
 
     def test_maneuver_starts_on_click_and_ends_on_second_click(self) -> None:
         labels = SessionLabels()
-        self._feed(labels, range(1, 3))
+        self._feed(labels, range(1, 31))
         labels.press(MANEUVER, "左转", 0.0)
-        middle = self._feed(labels, range(3, 6))
+        middle = self._feed(labels, range(31, 51))
         labels.press(MANEUVER, "左转", 5.0)
-        after = self._feed(labels, range(6, 8))
-        self.assertEqual([row[1] for row in middle], ["左转"] * 3)
-        self.assertEqual([row[1] for row in after], ["", ""])
-        segment = [s for s in labels.segments() if s.group == MANEUVER][0]
-        self.assertEqual((segment.first_row, segment.last_row), (3, 5))
+        after = self._feed(labels, range(51, 51 + PAD_ROWS + 5))
+        self.assertEqual([row[1] for row in middle], ["左转"] * 20)
+        # 点了结束之后再多标半秒，然后才是空的。
+        self.assertEqual([row[1] for row in after], ["左转"] * PAD_ROWS + [""] * 5)
+
+    def test_maneuver_is_padded_half_a_second_on_both_sides(self) -> None:
+        labels = SessionLabels()
+        self._feed(labels, range(1, 31))
+        labels.press(MANEUVER, "急刹", 0.0)
+        self._feed(labels, range(31, 41))
+        labels.press(MANEUVER, "急刹", 1.0)
+        self._feed(labels, range(41, 61))
+        labels.finish()
+        segment = labels.segments()[0]
+        self.assertEqual((segment.first_row, segment.last_row), (31 - PAD_ROWS, 40 + PAD_ROWS))
+        self.assertEqual(segment.first_time, f"t{31 - PAD_ROWS}")
+        # 往前补的那几行已经按"没标签"写进 CSV 了，停止时要重写。
+        self.assertTrue(labels.needs_rewrite)
+
+    def test_padding_never_reaches_before_the_first_row(self) -> None:
+        labels = SessionLabels()
+        self._feed(labels, range(1, 4))
+        labels.press(MANEUVER, "左转", 0.0)
+        self._feed(labels, range(4, 8))
+        labels.finish()
+        self.assertEqual(labels.segments()[0].first_row, 1)
+
+    def test_close_maneuvers_split_the_gap_instead_of_overlapping(self) -> None:
+        labels = SessionLabels()
+        self._feed(labels, range(1, 31))
+        labels.press(MANEUVER, "左变道", 0.0)
+        self._feed(labels, range(31, 51))
+        labels.press(MANEUVER, "左变道", 1.0)        # 第 50 行之后点结束
+        self._feed(labels, range(51, 55))             # 只隔 4 行
+        labels.press(MANEUVER, "右变道", 2.0)
+        self._feed(labels, range(55, 75))
+        labels.finish()
+        first, second = [s for s in labels.segments() if s.group == MANEUVER]
+        self.assertEqual(first.last_row + 1, second.first_row, "两段之间不该有空隙也不该重叠")
+        self.assertEqual(first.last_row, (50 + 55) // 2)
+
+    def test_direct_switch_is_not_padded_into_the_previous_maneuver(self) -> None:
+        labels = SessionLabels()
+        labels.press(MANEUVER, "左变道", 0.0)
+        self._feed(labels, range(1, 21))
+        labels.press(MANEUVER, "右变道", 1.0)
+        self._feed(labels, range(21, 41))
+        labels.finish()
+        first, second = labels.segments()
+        self.assertEqual((first.last_row, second.first_row), (20, 21))
+
+    def test_timed_out_maneuver_is_not_padded_after(self) -> None:
+        labels = SessionLabels()
+        labels.press(MANEUVER, "掉头", 0.0)
+        self._feed(labels, range(1, 6))
+        labels.expire(MANEUVER_TIMEOUT_S)
+        self.assertEqual(self._feed(labels, range(6, 8)), [("", ""), ("", "")])
+
+    def test_environment_is_never_padded(self) -> None:
+        labels = SessionLabels()
+        self._feed(labels, range(1, 31))
+        labels.press(ENVIRONMENT, "颠簸", 0.0)
+        self._feed(labels, range(31, 41))
+        labels.finish()
+        self.assertEqual(labels.segments()[0].first_row, 31)
 
     def test_clicking_another_maneuver_switches_directly(self) -> None:
         labels = SessionLabels()
@@ -648,7 +709,9 @@ class LabelTests(unittest.TestCase):
         labels.press(MANEUVER, "左转", 0.0)
         self.assertEqual(self._feed(labels, range(1, 2)), [("平直路", "左转")])
         labels.press(MANEUVER, "左转", 1.0)
-        self.assertEqual(self._feed(labels, range(2, 3)), [("平直路", "")])
+        rows = self._feed(labels, range(2, 3 + PAD_ROWS))
+        self.assertEqual(rows[-1], ("平直路", ""))
+        self.assertTrue(all(environment == "平直路" for environment, _ in rows))
 
     def test_forgotten_maneuver_times_out_and_is_flagged(self) -> None:
         labels = SessionLabels()
@@ -751,10 +814,18 @@ class SteeringTests(unittest.TestCase):
     def hold(self, a, seconds):
         return [a] * int(seconds * self.RATE)
 
-    def sweep(self, left=520, right=510):
-        return (self.hold(0, 3) + self.ramp(0, left, 2) + self.hold(left, 2)
-                + self.ramp(left, -right, 3) + self.hold(-right, 2)
-                + self.ramp(-right, 0, 2) + self.hold(0, 3))
+    def wobble(self, level, seconds, amplitude):
+        """手扶着方向盘停在某个位置，慢慢晃。"""
+        import numpy as np
+        n = int(seconds * self.RATE)
+        return list(level + amplitude * np.sin(2 * np.pi * np.arange(n) / self.RATE))
+
+    def sweep(self, left=520, right=510, first_center=0.0, second_center=0.0, shake=0.0):
+        """左打满 → 回正 → 右打满 → 回正。"""
+        return (self.hold(0, 1) + self.ramp(0, left, 2) + self.hold(left, 2)
+                + self.ramp(left, first_center, 2) + self.wobble(first_center, 2.5, shake)
+                + self.ramp(first_center, -right, 2.5) + self.hold(-right, 2)
+                + self.ramp(-right, second_center, 2) + self.wobble(second_center, 2.5, shake))
 
     def turn(self, peak, up=3, keep=2, down=3):
         return self.ramp(0, peak, up) + self.hold(peak, keep) + self.ramp(peak, 0, down)
@@ -772,7 +843,7 @@ class SteeringTests(unittest.TestCase):
         calibration = wizard.result
         self.assertAlmostEqual(calibration.left_lock_deg, 520, delta=3)
         self.assertAlmostEqual(calibration.right_lock_deg, 510, delta=3)
-        self.assertLess(abs(wizard.return_reading), 3)
+        self.assertLess(wizard.center_spread, 3)
         error = np.degrees(np.arccos(abs(np.dot(calibration.axis, self.axis))))
         self.assertLess(error, 1.0)
         self.assertEqual(wizard.warnings, [])
@@ -786,14 +857,39 @@ class SteeringTests(unittest.TestCase):
         for _ in range(40):
             wizard.feed(0, 0, 0)
         self.assertTrue(wizard.no_signal)
-        self.assertEqual(wizard.step, "center")
+        self.assertEqual(wizard.step, "left")
 
-    def test_wizard_does_not_finish_until_the_wheel_is_back_to_center(self) -> None:
+    def test_wizard_does_not_finish_until_the_wheel_is_back_near_center(self) -> None:
         wizard = CalibrationWizard()
-        sequence = self.sweep()[: -int(5 * self.RATE)] + self.ramp(-510, -200, 1) + self.hold(-200, 4)
+        sequence = (self.hold(0, 1) + self.ramp(0, 520, 2) + self.hold(520, 2)
+                    + self.ramp(520, 0, 2) + self.hold(0, 2.5)
+                    + self.ramp(0, -510, 2.5) + self.hold(-510, 2)
+                    + self.ramp(-510, -200, 1) + self.hold(-200, 4))   # 停在 -200°，没回来
         for x, y, z in self.accel(sequence):
             wizard.feed(x, y, z)
         self.assertEqual(wizard.step, "return")
+        self.assertAlmostEqual(wizard.off_center, -200, delta=10)
+
+    def test_imperfect_and_shaky_centering_is_accepted(self) -> None:
+        """人手回正不会很准，也停不稳：偏几度、晃几度都该照常完成。"""
+        wizard = self.calibrate(first_center=8, second_center=-6, shake=3)
+        self.assertEqual(wizard.step, "done")
+        self.assertEqual(wizard.warnings, [])
+        self.assertAlmostEqual(wizard.center_spread, 14, delta=2)
+        # 零点取两次回正的平均（+1°），满舵是相对它量的。
+        self.assertAlmostEqual(wizard.result.left_lock_deg, 519, delta=3)
+        self.assertAlmostEqual(wizard.result.right_lock_deg, 511, delta=3)
+
+    def test_two_centers_far_apart_are_flagged(self) -> None:
+        wizard = self.calibrate(first_center=15, second_center=-15)
+        self.assertTrue(any("没摆正" in w for w in wizard.warnings), wizard.warnings)
+
+    def test_fidgeting_before_starting_is_not_taken_as_a_step(self) -> None:
+        wizard = CalibrationWizard()
+        for x, y, z in self.accel(self.wobble(0, 2, 20) + self.sweep()):
+            wizard.feed(x, y, z)
+        self.assertEqual(wizard.step, "done")
+        self.assertAlmostEqual(wizard.result.left_lock_deg, 520, delta=3)
 
     def test_calibration_survives_a_round_trip_through_settings(self) -> None:
         calibration = self.calibrate().result

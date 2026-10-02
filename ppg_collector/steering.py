@@ -28,8 +28,21 @@ import numpy as np
 ROWS_PER_SECOND = 1000 / 48
 SMOOTH_ROWS = 5                    # 约 0.25 秒，压掉颠簸又不拖慢起止点
 STILL_ROWS = 20                    # 1 秒
-STILL_MAX_DEG = 1.5                # 实测：停车时 1 秒内方向最多偏 0.4°，开车中位 1.8°
-MIN_TURN_PATH_DEG = 90             # 这一步至少要转这么多才算"打过了"
+# 校准时手扶着方向盘，停在中间也会慢慢晃一两度。门槛放在 6°（重力方向 1 秒内
+# 的最大偏离），能容忍方向盘 ±3° 的晃动——合成测试里 3° 的门槛在 ±2° 的晃动下
+# 就认不出回正，向导还会把下一个停住的位置当成回正，后面全错位。满舵那两步顶
+# 着机械限位，本来就稳；真在转方向盘时 1 秒内的偏离远大于 6°。
+STILL_MAX_DEG = 6.0
+# 1 秒的窗口本身已经保证这 1 秒没怎么动，再确认半秒就够了：每步停约 1.5 秒。
+HOLD_CONFIRM_ROWS = 10
+# 每一步都是一次大幅转动（中间到满舵四五百度），至少转这么多才算这一步"打过了"，
+# 免得打开向导时手一碰、晃几下就被当成一步。不能定太高：定到 180° 时，只打了
+# 150° 的人会卡在某一步不动，连"没打满"的提示都看不到。
+MIN_TURN_PATH_DEG = 100
+# 回正不要求很准：停在 ±30° 以内就算回正了。两次回正一起定零点，取平均。
+CENTER_TOLERANCE_DEG = 30
+# 两次回正的位置差得太多，说明有一次没摆正，提醒重来。
+CENTER_SPREAD_WARN_DEG = 20
 
 # 自动回正：重力只能告诉你方向盘指向哪个角度（-180°～180°），分不出 30° 和
 # 390°。多转了几圈得靠前后连着数，而数圈是会数错的——18 趟真实数据里有 3 趟
@@ -152,24 +165,30 @@ def recenter(angle: np.ndarray, wrapped: np.ndarray) -> np.ndarray:
 
 
 def fit_calibration(
-    acc: np.ndarray, center: slice, left: slice, right: slice
-) -> tuple[SteeringCalibration, list[str]]:
-    """用回正 → 左打满 → 右打满这一整段数据定出安装参数。
+    acc: np.ndarray, left: slice, centers: list[slice], right: slice
+) -> tuple[SteeringCalibration, list[str], float]:
+    """用 左打满 → 回正 → 右打满 → 回正 这一整段数据定出安装参数。
 
-    返回校准结果和需要提醒的问题；问题列表为空就是校准良好。
+    零点取几次回正的平均方向——手不一定每次都摆得很正，平均一下误差会小一半。
+    返回校准结果、需要提醒的问题（空列表就是校准良好）、两次回正相差多少度。
     """
     g = _unit(_smooth(np.asarray(acc, dtype=float)))
-    sweep = g[center.start:right.stop]
+    marks = [left, right, *centers]
+    begin, stop = min(m.start for m in marks), max(m.stop for m in marks)
+    sweep = g[begin:stop]
     _, singular, vectors = np.linalg.svd(sweep - sweep.mean(0), full_matrices=False)
     axis = vectors[2]
     planarity = float(singular[2] ** 2 / np.sum(singular ** 2))
 
-    g0 = g[center].mean(0)
-    in_plane = g0 - (g0 @ axis) * axis
     warnings: list[str] = []
-    if np.linalg.norm(in_plane) < 0.2:
+    in_plane = []
+    for mark in centers:
+        g0 = g[mark].mean(0)
+        in_plane.append(g0 - (g0 @ axis) * axis)
+    average = np.mean([v / max(np.linalg.norm(v), 1e-9) for v in in_plane], axis=0)
+    if min(np.linalg.norm(v) for v in in_plane) < 0.2:
         warnings.append("方向盘几乎是水平的，重力在方向盘平面里的分量太小，测不准转角。")
-    zero = in_plane / max(np.linalg.norm(in_plane), 1e-9)
+    zero = average / max(np.linalg.norm(average), 1e-9)
 
     calibration = SteeringCalibration(
         axis=tuple(float(x) for x in axis),
@@ -179,12 +198,13 @@ def fit_calibration(
         right_lock_deg=0.0,
         planarity=planarity,
     )
-    # 沿着整段扫动展开，起点是回正（≈0°）。
+    # 沿着整段扫动展开，再以几次回正的平均为 0°。
     path = np.degrees(np.unwrap(np.radians(calibration.wrapped_angles(sweep))))
-    path -= np.median(path[: center.stop - center.start])
-    offset = center.start
-    left_angle = float(np.median(path[left.start - offset:left.stop - offset]))
-    right_angle = float(np.median(path[right.start - offset:right.stop - offset]))
+    at = lambda mark: float(np.median(path[mark.start - begin:mark.stop - begin]))
+    center_levels = [at(mark) for mark in centers]
+    reference = float(np.mean(center_levels))
+    left_angle, right_angle = at(left) - reference, at(right) - reference
+    spread = float(max(center_levels) - min(center_levels)) if len(centers) > 1 else 0.0
     if left_angle < 0:
         calibration.left_sign = -1
         left_angle, right_angle = -left_angle, -right_angle
@@ -201,40 +221,45 @@ def fit_calibration(
             )
         elif abs(left_angle + right_angle) > 0.3 * max(left_angle, -right_angle):
             warnings.append(f"左 {left_angle:.0f}°、右 {-right_angle:.0f}°，两边差得比较多。")
+    if spread > CENTER_SPREAD_WARN_DEG:
+        warnings.append(f"两次回正的位置差了 {spread:.0f}°，有一次没摆正。")
     if planarity > 0.05:
         warnings.append("转动时重力方向不在一个平面里，传感器可能没固定牢，或者转的时候车在动。")
-    return calibration, warnings
+    return calibration, warnings, round(spread, 1)
 
 
 class CalibrationWizard:
     """校准向导的状态机。一行一行喂加速度，它自己判断每一步做完没有。
 
-    不需要界面也能跑，方便测试。判断只靠两件事：停住了没有（1 秒内方向
-    变化 < 1.5°），以及这一步转了多少（重力方向走过的路程）。
+    顺序：左打满 → 回正 → 右打满 → 回正。不需要一开始先停稳等进度条——每一步
+    都是"转过一大段、然后停住"，所以打开向导时手怎么放都没关系。判断只靠两件
+    事：这一步转了多少（重力方向走过的路程），以及停住了没有。
+
+    不需要界面也能跑，方便测试。
     """
 
-    STEPS = ("center", "left", "right", "return", "done")
+    STEPS = ("left", "center", "right", "return", "done")
     PROMPTS = {
-        "center": "车停稳，方向盘回正，别动",
         "left": "向左打满，停住",
-        "right": "再向右打满，停住",
-        "return": "回正，停住",
+        "center": "回正，停住",
+        "right": "向右打满，停住",
+        "return": "再回正，停住",
         "done": "校准完成",
     }
-    HOLD_ROWS = {"center": 2 * STILL_ROWS, "left": STILL_ROWS, "right": STILL_ROWS, "return": STILL_ROWS}
 
     def __init__(self) -> None:
         self.samples: list[tuple[float, float, float]] = []
-        self.step = "center"
+        self.step = "left"
         self.marks: dict[str, slice] = {}
         self.path_deg = 0.0             # 这一步重力方向走过的路程
         self.still_rows = 0
         self.result: SteeringCalibration | None = None
         self.warnings: list[str] = []
-        self.return_reading: float | None = None
+        self.center_spread: float | None = None
+        self.off_center: float | None = None   # 第二次回正停住时离中间多远
+        self._provisional: SteeringCalibration | None = None
         self._recent: deque[np.ndarray] = deque(maxlen=STILL_ROWS)
         self._smooth: deque[np.ndarray] = deque(maxlen=SMOOTH_ROWS)
-        self._center_g: np.ndarray | None = None
 
     @property
     def step_number(self) -> int:
@@ -242,8 +267,13 @@ class CalibrationWizard:
 
     @property
     def hold_progress(self) -> float:
-        need = self.HOLD_ROWS.get(self.step)
-        return 0.0 if not need else min(1.0, self.still_rows / need)
+        if self.step == "done" or self.path_deg < MIN_TURN_PATH_DEG:
+            return 0.0
+        return min(1.0, self.still_rows / HOLD_CONFIRM_ROWS)
+
+    @property
+    def turned_enough(self) -> bool:
+        return self.path_deg >= MIN_TURN_PATH_DEG
 
     @property
     def no_signal(self) -> bool:
@@ -263,34 +293,40 @@ class CalibrationWizard:
             self.path_deg += float(_angle_between(g, self._recent[-1]))
         self._recent.append(g)
 
-        spread = float(np.max(_angle_between(np.array(self._recent), g))) if len(self._recent) == STILL_ROWS else 99.0
+        full = len(self._recent) == STILL_ROWS
+        spread = float(np.max(_angle_between(np.array(self._recent), g))) if full else 99.0
         self.still_rows = self.still_rows + 1 if spread < STILL_MAX_DEG else 0
 
-        need = self.HOLD_ROWS[self.step]
-        if self.still_rows < need:
+        if self.still_rows < HOLD_CONFIRM_ROWS or not self.turned_enough:
             return False
-        if self.step != "center" and self.path_deg < MIN_TURN_PATH_DEG:
-            return False            # 停着，但这一步还没真正转过
-        if self.step == "return" and self._center_g is not None:
-            if float(_angle_between(g, self._center_g)) > 8:
-                return False        # 停住了，但还没回到正中
+        if self.step == "return" and not self._back_to_center():
+            return False            # 停住了，但还没回到中间附近
         end = len(self.samples)
-        self.marks[self.step] = slice(end - need, end)
+        self.marks[self.step] = slice(end - STILL_ROWS, end)
         return self._advance()
 
+    def _back_to_center(self) -> bool:
+        """第二次回正：按第一次回正定出的零点，现在是不是在 ±30° 以内。"""
+        if self._provisional is None:
+            return True
+        acc = np.array(self.samples[self.marks["center"].start:])
+        path = np.degrees(np.unwrap(np.radians(
+            self._provisional.wrapped_angles(_unit(_smooth(acc)))
+        )))
+        self.off_center = float(np.median(path[-STILL_ROWS:]) - np.median(path[:STILL_ROWS]))
+        return abs(self.off_center) <= CENTER_TOLERANCE_DEG
+
     def _advance(self) -> bool:
-        if self.step == "center":
-            mark = self.marks["center"]
-            self._center_g = _unit(np.mean(np.array(self.samples[mark]), axis=0))
+        acc = np.array(self.samples)
         if self.step == "right":
-            self.result, self.warnings = fit_calibration(
-                np.array(self.samples), self.marks["center"], self.marks["left"], self.marks["right"]
+            self._provisional, _, _ = fit_calibration(
+                acc, self.marks["left"], [self.marks["center"]], self.marks["right"]
             )
-        if self.step == "return" and self.result is not None:
-            reading = self.result.angles(np.array(self.samples))[self.marks["return"]]
-            self.return_reading = round(float(np.median(reading)), 1)
-            if abs(self.return_reading) > 10:
-                self.warnings.append(f"回正后读数是 {self.return_reading:+.0f}°，按理应该接近 0°。")
+        if self.step == "return":
+            self.result, self.warnings, self.center_spread = fit_calibration(
+                acc, self.marks["left"], [self.marks["center"], self.marks["return"]],
+                self.marks["right"],
+            )
         self.step = self.STEPS[self.STEPS.index(self.step) + 1]
         self.path_deg = 0.0
         self.still_rows = 0

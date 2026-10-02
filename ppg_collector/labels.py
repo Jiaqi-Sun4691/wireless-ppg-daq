@@ -43,6 +43,10 @@ DEFAULT_MANEUVER_LABELS = (
 
 # 正常的转弯、变道、掉头都用不了这么久；超过了基本是忘了点结束。
 MANEUVER_TIMEOUT_S = 30.0
+# 人按按钮总比真实动作慢一点，所以操作往前多标半秒、往后多标半秒，留点余地。
+# 只对操作生效：环境是一段接一段连着的，前后多标会侵占相邻那一段。
+MANEUVER_PAD_S = 0.5
+PAD_ROWS = round(MANEUVER_PAD_S * 1000 / 48)    # 采集节奏 48 ms 一行
 UNDO_DEPTH = 50
 
 # 会话文件夹里的时间段表。它也是 .csv，扫描历史采集时要认得它，别当成一次采集。
@@ -79,10 +83,15 @@ class Track:
 
     group: str
     toggle: bool                       # True：再点一次结束（操作）；False：只能切换（环境）
+    pad_rows: int = 0                  # 前后各多标几行（操作用，环境为 0）
     current: str | None = None
     since: float | None = None         # 点下去的 monotonic 时刻，界面计时和超时用
     segments: list[Segment] = field(default_factory=list)
     open: Segment | None = None
+    tail_rows: int = 0                 # 点了结束之后还要多标几行
+    tail_label: str | None = None
+    end_click_row: int | None = None   # 点结束时写到了第几行
+    rows_written: int = 0
 
     def press(self, label: str, now: float) -> str | None:
         """处理一次点击，返回给撤销按钮看的描述；状态没变就返回 None。"""
@@ -90,12 +99,18 @@ class Track:
             if not self.toggle:
                 return None
             self.current, self.since = None, None
+            if self.pad_rows:
+                # 结束后再多标几行。
+                self.tail_label, self.tail_rows = label, self.pad_rows
+                self.end_click_row = self.rows_written
             return f"结束 {label}"
+        if self.tail_rows and self.tail_label != label:
+            self.tail_rows, self.tail_label = 0, None   # 上一个的尾巴让位给新的
         self.current, self.since = label, now
         return f"{'开始' if self.toggle else '切到'} {label}"
 
     def expire(self, now: float, limit: float) -> str | None:
-        """操作持续太久就自动结束，返回被结束的标签。"""
+        """操作持续太久就自动结束，返回被结束的标签。超时不往后多标：那不是人点的结束。"""
         if not self.toggle or self.current is None or self.since is None:
             return None
         if now - self.since < limit:
@@ -106,23 +121,50 @@ class Track:
             self.open.timed_out = True
         return label
 
-    def on_row(self, row: int, ms: int, when: str) -> str:
-        """写一行数据时调用，返回这一行该写的标签，并顺手切分时间段。"""
+    def on_row(self, row: int, ms: int, when: str, times: list[tuple[int, str]]) -> str:
+        """写一行数据时调用，返回这一行该写的标签，并顺手切分时间段。
+
+        times[i] 是第 i+1 行的 (timestamp, system_time)，往前补标签时查起止时刻用。
+        """
+        self.rows_written = row
         label = self.current or ""
+        if not label and self.tail_rows:
+            label = self.tail_label or ""
+            self.tail_rows -= 1
+            if not self.tail_rows:
+                self.tail_label = None
         if self.open is not None and self.open.label != label:
             self.segments.append(self.open)
             self.open = None
         if label and self.open is None:
-            self.open = Segment(self.group, label, row, row, ms, ms, when, when)
+            first = self._padded_start(row)
+            ms0, when0 = times[first - 1] if first < row else (ms, when)
+            self.open = Segment(self.group, label, first, row, ms0, ms, when0, when)
         elif self.open is not None:
             self.open.last_row, self.open.last_ms, self.open.last_time = row, ms, when
         return label
+
+    def _padded_start(self, row: int) -> int:
+        """新段往前补几行。不越过上一段；和上一段的尾巴撞上时，从两次点击的中间分开。"""
+        if not self.pad_rows:
+            return row
+        first = max(1, row - self.pad_rows)
+        if self.segments:
+            previous = self.segments[-1]
+            if previous.last_row >= first:
+                ended = self.end_click_row if self.end_click_row is not None else previous.last_row
+                middle = (ended + row) // 2
+                if previous.last_row > middle and middle >= previous.first_row:
+                    previous.last_row = middle
+                first = max(first, previous.last_row + 1)
+        return min(first, row)
 
     def close(self) -> None:
         if self.open is not None:
             self.segments.append(self.open)
             self.open = None
         self.current, self.since = None, None
+        self.tail_rows, self.tail_label = 0, None
 
     def all_segments(self) -> list[Segment]:
         return self.segments + ([self.open] if self.open is not None else [])
@@ -134,10 +176,12 @@ class SessionLabels:
     def __init__(self) -> None:
         self.tracks: dict[str, Track] = {
             ENVIRONMENT: Track(ENVIRONMENT, toggle=False),
-            MANEUVER: Track(MANEUVER, toggle=True),
+            MANEUVER: Track(MANEUVER, toggle=True, pad_rows=PAD_ROWS),
         }
         self._undo: list[tuple[dict[str, Track], str]] = []
-        # 撤销过的话，CSV 里有些行是按撤销前的标签写的，停止时要重写。
+        self.times: list[tuple[int, str]] = []
+        # 往前补过标签、或者撤销过，CSV 里有些行就和最终的时间段对不上，停止时
+        # 按时间段把标签列重写一遍。
         self.needs_rewrite = False
 
     def press(self, group: str, label: str, now: float) -> str | None:
@@ -169,7 +213,15 @@ class SessionLabels:
         return expired
 
     def on_row(self, row: int, ms: int, when: str) -> tuple[str, ...]:
-        return tuple(self.tracks[group].on_row(row, ms, when) for group in LABEL_COLUMNS)
+        self.times.append((ms, when))
+        labels = []
+        for group in LABEL_COLUMNS:
+            track = self.tracks[group]
+            opened_before = track.open
+            labels.append(track.on_row(row, ms, when, self.times))
+            if track.open is not None and track.open is not opened_before and track.open.first_row < row:
+                self.needs_rewrite = True          # 往前补了已经写进 CSV 的行
+        return tuple(labels)
 
     def finish(self) -> None:
         for track in self.tracks.values():
@@ -179,6 +231,16 @@ class SessionLabels:
         found = [s for group in LABEL_COLUMNS for s in self.tracks[group].all_segments()]
         found.sort(key=lambda s: (s.first_row, LABEL_COLUMNS.index(s.group)))
         return found
+
+    def spans(self, first_row: int, last_row: int) -> dict[str, list[Segment]]:
+        """和 [first_row, last_row] 有重叠的时间段，给波形图画阴影用。"""
+        return {
+            group: [
+                s for s in self.tracks[group].all_segments()
+                if s.last_row >= first_row and s.first_row <= last_row
+            ]
+            for group in LABEL_COLUMNS
+        }
 
 
 def parse_label_list(text: str) -> list[str]:

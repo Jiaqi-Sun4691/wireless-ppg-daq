@@ -353,6 +353,8 @@ class PPGCollectorApp:
         self.firmware_completed: set[str] = set()
 
         self.plot_timestamps: deque[int] = deque(maxlen=self.ORIGINAL_PLOT_WINDOW)
+        # 波形上每个点对应 CSV 的第几行（没在采集的点是 None），画标注阴影用。
+        self.plot_rows: deque[int | None] = deque(maxlen=self.ORIGINAL_PLOT_WINDOW)
         self.plot_data: dict[str, deque[float]] = {
             key: deque(maxlen=self.ORIGINAL_PLOT_WINDOW)
             for key in ("finger", "wrist", "other")
@@ -937,7 +939,7 @@ class PPGCollectorApp:
         self.calibration_result_label.pack(anchor="w", pady=(10, 0))
         tk.Label(
             window,
-            text="每一步停住 1～2 秒，程序会自动进入下一步。车要停稳，挂 P 档或拉手刹。",
+            text="每一步停住 1～2 秒，程序会自动进入下一步。回正不用很准，大致摆正就行。车要停稳，挂 P 档或拉手刹。",
             bg=COLORS["surface"], fg=COLORS["muted"], font=("Helvetica Neue", 10),
         ).pack(anchor="w", pady=(14, 0))
         buttons = tk.Frame(window, bg=COLORS["surface"])
@@ -966,12 +968,11 @@ class PPGCollectorApp:
             status = "收不到方向盘那块板的数据。看一下采集页 Wheel 卡片是不是在线。"
         elif wizard.step == "done":
             status = ""
-        elif wizard.step == "center":
-            # 第一步没完成就开始转，后面每一步都会错位，所以这一步要说得特别清楚。
-            status = ("保持不动，正在记录回正位置……" if wizard.still_rows
-                      else "别动，等进度条走满再开始转")
-        elif wizard.path_deg < 90:
-            status = "转动中……" if wizard.still_rows == 0 else "等你转方向盘"
+        elif not wizard.turned_enough:
+            # 停住了却还没转够：多半是没打到位，别让人干等。
+            status = "还没打到位，再多转一些" if wizard.still_rows else "转动中……"
+        elif wizard.step == "return" and wizard.off_center is not None and wizard.still_rows:
+            status = f"离中间还有 {abs(wizard.off_center):.0f}°，再回一点"
         else:
             status = "保持住……" if wizard.still_rows else "转动中……"
         self.calibration_status_var.set(status)
@@ -979,7 +980,7 @@ class PPGCollectorApp:
             result = wizard.result
             lines = [
                 f"左打满 {result.left_lock_deg:.0f}°，右打满 {result.right_lock_deg:.0f}°，"
-                f"回正读数 {self._degrees(wizard.return_reading)}"
+                f"两次回正相差 {wizard.center_spread:.0f}°"
             ]
             if wizard.warnings:
                 lines += ["", *[f"⚠ {w}" for w in wizard.warnings], "", "建议点「重来」。"]
@@ -1243,6 +1244,7 @@ class PPGCollectorApp:
         self.plot_corr_fw_text = parts.corr_texts["fw"]
         self.plot_corr_fo_text = parts.corr_texts["fo"]
         self.plot_corr_wo_text = parts.corr_texts["wo"]
+        self._build_label_shading()
         self.plot_canvas = FigureCanvasTkAgg(self.figure, master=self.plot_tab)
         # plot.py 里的边距是按图高的比例给的，这是为了重建录屏的固定尺寸。
         # 界面里的图会随窗口变矮（采集页加了标注栏之后更明显），比例边距就
@@ -2850,6 +2852,7 @@ class PPGCollectorApp:
         self.parse_errors = 0
         self.sample_times.clear()
         self.plot_timestamps.clear()
+        self.plot_rows.clear()
         for values in self.plot_data.values():
             values.clear()
         self.last_line_monotonic = None
@@ -3042,14 +3045,89 @@ class PPGCollectorApp:
                     )
                 self.recorder.write_sample(sample, labels)
                 self.last_recorded_timestamp = sample.timestamp_ms
+                self.plot_rows.append(self.recorder.row_count)
             else:
                 self.duplicate_timestamps += 1
+                self.plot_rows.append(None)
+        else:
+            self.plot_rows.append(None)
 
     def _append_plot_sample(self, sample: DataSample) -> None:
         self.plot_timestamps.append(sample.timestamp_ms)
         self.plot_data["finger"].append(sample.finger)
         self.plot_data["wrist"].append(sample.wrist)
         self.plot_data["other"].append(sample.other)
+
+    # 标注阴影：操作是整段的紫色阴影，环境是图底部一条绿色细带（字写在带子里）。
+    # 颜色和标注栏里选中的按钮一致，一眼对得上。
+    SHADING = {
+        MANEUVER: {"color": "#534AB7", "alpha": 0.16, "height": 1.0,
+                   "text_y": 0.13, "text_color": "#534AB7"},
+        ENVIRONMENT: {"color": "#0F6E56", "alpha": 0.75, "height": 0.07,
+                      "text_y": 0.035, "text_color": "white"},
+    }
+    SHADING_POOL = 8          # 400 个点（约 19 秒）里同时出现的段不会超过这么多
+
+    def _build_label_shading(self) -> None:
+        from matplotlib.patches import Rectangle
+        from matplotlib.transforms import blended_transform_factory
+
+        # 横向按采样点（数据坐标），纵向按图框高度（0~1），阴影才能铺满上下。
+        blend = blended_transform_factory(self.ppg_axis.transData, self.ppg_axis.transAxes)
+        self.shading: dict[str, list[tuple]] = {}
+        for group, style in self.SHADING.items():
+            pool = []
+            for _ in range(self.SHADING_POOL):
+                patch = Rectangle(
+                    (0, 0), 1, style["height"], transform=blend,
+                    facecolor=style["color"], alpha=style["alpha"],
+                    edgecolor="none", zorder=0, visible=False,
+                )
+                self.ppg_axis.add_patch(patch)
+                text = self.ppg_axis.text(
+                    0, style["text_y"], "", transform=blend, ha="center", va="center",
+                    fontsize=9, color=style["text_color"], fontweight="bold",
+                    clip_on=True, visible=False,
+                    # matplotlib 在 macOS 上找不到苹方，冬青黑体是它能找到的简体中文字体。
+                    fontfamily=["Hiragino Sans GB", "STHeiti", "Arial Unicode MS", "sans-serif"],
+                )
+                pool.append((patch, text))
+            self.shading[group] = pool
+
+    def _refresh_label_shading(self) -> None:
+        """把正在显示的这 400 个点里的标注时间段画成阴影。
+
+        直接按时间段的行号画，所以前后各补的半秒、撤销后的结果都和最终写进
+        CSV 的一致——看到的就是存下来的。
+        """
+        found: dict[str, list[tuple[int, int, str]]] = {group: [] for group in self.SHADING}
+        labels = self.session_labels
+        rows = list(self.plot_rows)
+        known = [(i, r) for i, r in enumerate(rows) if r is not None]
+        if labels is not None and known:
+            offset = self.ORIGINAL_PLOT_WINDOW - len(rows)   # 点不满 400 时曲线靠右
+            x_of = {r: offset + i for i, r in known}
+            first, last = known[0][1], known[-1][1]
+            for group, segments in labels.spans(first, last).items():
+                for segment in segments:
+                    xs = [x_of[r] for r in range(max(segment.first_row, first),
+                                                 min(segment.last_row, last) + 1) if r in x_of]
+                    if xs:
+                        found[group].append((min(xs), max(xs), segment.label))
+        for group, pool in self.shading.items():
+            spans = found[group][-len(pool):]
+            for k, (patch, text) in enumerate(pool):
+                if k < len(spans):
+                    x0, x1, label = spans[k]
+                    patch.set_x(x0 - 0.5)
+                    patch.set_width(x1 - x0 + 1)
+                    patch.set_visible(True)
+                    text.set_position(((x0 + x1) / 2, text.get_position()[1]))
+                    text.set_text(label)
+                    text.set_visible(True)
+                else:
+                    patch.set_visible(False)
+                    text.set_visible(False)
 
     PLOT_BOTTOM_POINTS = 40   # x 轴刻度 + "Sample Index" 大约要这么高
 
@@ -3070,6 +3148,7 @@ class PPGCollectorApp:
             if len(values) < self.ORIGINAL_PLOT_WINDOW:
                 values = [0] * (self.ORIGINAL_PLOT_WINDOW - len(values)) + values
             line.set_ydata(values)
+        self._refresh_label_shading()
         self.plot_canvas.draw_idle()
 
         if self.recorder.video_active and now - self.last_video_frame_at >= 0.05:

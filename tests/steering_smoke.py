@@ -1,7 +1,7 @@
 """方向盘校准的端到端自检：不接硬件，在真实界面上走一遍完整流程。
 
 回放一段合成数据（方向盘那块板的重力读数按已知装法生成）：
-  1. 回正 → 左打满 → 右打满 → 回正：校准向导应该自己一步步走完
+  1. 左打满 → 回正 → 右打满 → 回正（回正时偏一点、晃一点）：校准向导应该自己一步步走完
   2. 开车：直行 → 左转 → 直行 → 右转 → 直行
 采集时像人一样晚按：看到方向盘打过去 1 秒后才点「左转」，回正 1 秒后才点结束。
 停止后点「校准标注」，左转应该被对齐回真实的起止。
@@ -56,9 +56,12 @@ def turn(peak):
 
 
 def write_source(path: Path) -> tuple[int, tuple[int, int]]:
-    # 开头回正多留几秒：和真人一样，先打开向导、停稳了才开始转。
-    sweep = hold(0, 6) + ramp(0, 520, 2) + hold(520, 2) + ramp(520, -510, 3) + hold(-510, 2) \
-        + ramp(-510, 0, 2) + hold(0, 4)
+    # 和真人一样：左打满 → 回正 → 右打满 → 回正，回正时偏一点、还有点晃。
+    def wobble(level, seconds, amplitude=2.0):
+        n = int(seconds * RATE)
+        return list(level + amplitude * np.sin(2 * np.pi * np.arange(n) / RATE))
+    sweep = hold(0, 2) + ramp(0, 520, 2) + hold(520, 2) + ramp(520, 6, 2) + wobble(6, 2.5) \
+        + ramp(6, -510, 2.5) + hold(-510, 2) + ramp(-510, -4, 2) + wobble(-4, 3)
     drive_start = len(sweep)
     drive = hold(0, 6)
     left = (drive_start + len(drive), drive_start + len(drive) + len(turn(450)) - 1)
@@ -118,7 +121,7 @@ def main() -> None:
                 wizard = app.calibration_wizard
                 if wizard is not None and wizard.step == "done":
                     assert not wizard.warnings, wizard.warnings
-                    assert abs(wizard.result.left_lock_deg - 520) < 5, wizard.result
+                    assert abs(wizard.result.left_lock_deg - 519) < 5, wizard.result
                     assert str(app.calibration_save_button.cget("state")) == "normal"
                     app._save_steering_calibration()
                     assert app.calibration_window is None, "保存后窗口没关"

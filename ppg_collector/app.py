@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from array import array
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -38,18 +37,6 @@ import os
 import signal
 import subprocess
 
-from .ambient import (
-    HANDS_OFF_LABEL,
-    AmbientMeasurement,
-    LightCheck,
-    ambient_path_for,
-    hands_off_segments,
-    measure_hands_off,
-    measure_segment,
-    measure_span,
-    saturation_summary,
-    write_ambient_file,
-)
 from .library import SessionFile, scan_sessions, update_session_metadata
 from . import __version__
 from .plot import (
@@ -459,18 +446,6 @@ class PPGCollectorApp:
         self.steering_var = tk.StringVar(value="")
         self.calibration_wizard: CalibrationWizard | None = None
         self.calibration_window: tk.Toplevel | None = None
-        # 环境光：开车前校准的结果跟着之后的采集走；光线会变，所以只放内存、
-        # 不进设置文件，重开程序就得重测。
-        self.ambient_calibration: AmbientMeasurement | None = None
-        self.light_check: LightCheck | None = None
-        self.light_window: tk.Toplevel | None = None
-        self.light_check_rows = 0
-        self.light_check_started = ""
-        self.light_check_finished = ""
-        # 这次采集每一行的三路 PPG，停止时量「手离开方向盘」和整体饱和用。
-        # 100 分钟约 12.5 万行 × 3 路 × 2 字节，不到 1 MB。
-        self.session_ppg: dict[str, array] = {}
-        self.hands_off_watch: int | None = None
 
         self._configure_styles()
         self._build_ui()
@@ -788,7 +763,7 @@ class PPGCollectorApp:
             command=self._undo_label,
             state="disabled",
         )
-        self.label_undo_button.grid(row=0, column=4, sticky="e")
+        self.label_undo_button.grid(row=0, column=3, sticky="e")
         tk.Label(
             footer,
             textvariable=self.steering_var,
@@ -803,13 +778,6 @@ class PPGCollectorApp:
             command=self._open_steering_calibration,
         )
         self.steering_button.grid(row=0, column=2, sticky="e", padx=(0, 8))
-        self.light_button = ttk.Button(
-            footer,
-            text="环境光校准",
-            style="Secondary.TButton",
-            command=self._open_light_check,
-        )
-        self.light_button.grid(row=0, column=3, sticky="e", padx=(0, 8))
         self._rebuild_label_buttons()
         self._set_label_bar_enabled(False)
 
@@ -901,43 +869,12 @@ class PPGCollectorApp:
             elapsed = int(now - track.since)
             shown = f"{elapsed}s" if track.toggle else self._format_duration(elapsed)
             parts.append(f"{GROUP_NAMES[group]} {track.current} {shown}")
-        ambient = self._hands_off_live()
-        if ambient:
-            parts.append(ambient)
         self.label_status_var.set(
             "当前：" + "　·　".join(parts) if parts else "当前：还没有标注，先点一下环境。"
         )
         hint = labels.undo_hint
         self.label_undo_var.set(f"撤销：{hint}" if hint else "撤销")
         self.label_undo_button.configure(state="normal" if hint else "disabled")
-
-    def _hands_off_live(self) -> str | None:
-        """「手离开方向盘」进行中就实时显示环境光读数；这一段结束时记进日志。"""
-        labels = self.session_labels
-        finger = self.session_ppg.get("finger")
-        if labels is None or finger is None:
-            return None
-        track = labels.tracks[MANEUVER]
-        current = track.open if track.open is not None and track.open.label == HANDS_OFF_LABEL else None
-        closed = hands_off_segments(track.segments)
-        if self.hands_off_watch is not None and (current is None or current.first_row != self.hands_off_watch):
-            ended = next((s for s in closed if s.first_row == self.hands_off_watch), None)
-            if ended is not None:       # 撤销掉的就找不到，也就不记
-                x = np.frombuffer(finger, dtype=np.uint16).astype(float)
-                measured = measure_segment(x, ended, [s for s in closed if s is not ended])
-                self._log(f"环境光（手离开方向盘 {ended.seconds:.0f} 秒）：{measured.describe()}")
-            self.hands_off_watch = None
-        if current is None:
-            return None
-        self.hands_off_watch = current.first_row
-        x = np.frombuffer(finger, dtype=np.uint16).astype(float)
-        jump, exposed, _ = measure_span(x, current.first_row, current.last_row, closed)
-        bits = []
-        if jump is not None:
-            bits.append(f"抬手{jump.describe()}")
-        if exposed is not None:
-            bits.append(f"没盖住时{exposed.describe()}")
-        return "环境光 " + ("，".join(bits) if bits else "测量中…")
 
     # ---- 方向盘校准 ----
 
@@ -950,10 +887,6 @@ class PPGCollectorApp:
     def _refresh_steering_readout(self) -> None:
         calibration = self.steering_calibration
         recording = self.recorder.active
-        self.light_button.configure(
-            state="disabled" if recording or not self.connected or self.light_window else "normal",
-            text="重测环境光" if self.ambient_calibration else "环境光校准",
-        )
         self.steering_button.configure(
             state="disabled" if recording or not self.connected or self.calibration_window else "normal",
             text="重新校准" if calibration else "校准方向盘",
@@ -1094,9 +1027,6 @@ class PPGCollectorApp:
         self._close_steering_calibration()
 
     def _calibration_note(self) -> str:
-        return self._steering_note() + "\n" + self._ambient_note()
-
-    def _steering_note(self) -> str:
         calibration = self.steering_calibration
         if calibration is None:
             return "⚠ 方向盘还没校准：转弯标注事后没法自动校准。"
@@ -1104,19 +1034,6 @@ class PPGCollectorApp:
             return (f"⚠ 方向盘上次校准是 {calibration.calibrated_date}。"
                     "今天板子重新装过的话，请先点「重新校准」。")
         return f"方向盘已校准（今天 {calibration.calibrated_at[11:16]}）。"
-
-    def _ambient_note(self) -> str:
-        measured = self.ambient_calibration
-        if measured is None:
-            return "环境光没校准（可选）：开车时标「手离开方向盘」也会顺便测。"
-        try:
-            ago = datetime.now() - datetime.strptime(measured.end_time, "%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            return f"环境光 {measured.end_time[11:16]} 校准过。"
-        minutes = int(ago.total_seconds() // 60)
-        if minutes >= 60:
-            return f"环境光是 {minutes} 分钟前校准的，天色或地点变了可以点「重测环境光」。"
-        return f"环境光 {measured.end_time[11:16]} 校准过（{minutes} 分钟前）。"
 
     def _calibrate_selected_session(self) -> None:
         """按方向盘的真实动作校准这次采集的转弯标注。"""
@@ -1172,141 +1089,6 @@ class PPGCollectorApp:
         )
         self._refresh_files_list()
 
-    # ---- 环境光校准 ----
-
-    LIGHT_STEP_TEXT = {"ready": "准备", "off": "第 1 步 / 共 2 步", "on": "第 2 步 / 共 2 步", "done": "完成"}
-
-    def _open_light_check(self) -> None:
-        if self.recorder.active:
-            messagebox.showinfo(
-                "正在采集",
-                "环境光校准在开车前、没采集的时候做。开车时标「手离开方向盘」会顺便测。",
-            )
-            return
-        if not self.connected:
-            messagebox.showinfo("没有连接", "先连接 Master，校准要用指端那块板的实时数据。")
-            return
-        if self.light_window is not None:
-            self.light_window.lift()
-            return
-        self.light_check = LightCheck()
-        self.light_check_rows = 0
-        window = tk.Toplevel(self.root)
-        window.title("环境光校准")
-        window.configure(bg=COLORS["surface"], padx=28, pady=22)
-        window.resizable(False, False)
-        window.transient(self.root)
-        window.protocol("WM_DELETE_WINDOW", self._close_light_check)
-        self.light_window = window
-
-        self.light_step_var = tk.StringVar()
-        self.light_prompt_var = tk.StringVar()
-        self.light_status_var = tk.StringVar()
-        self.light_result_var = tk.StringVar()
-        tk.Label(window, textvariable=self.light_step_var, bg=COLORS["surface"],
-                 fg=COLORS["muted"], font=("Helvetica Neue", 11)).pack(anchor="w")
-        tk.Label(window, textvariable=self.light_prompt_var, bg=COLORS["surface"],
-                 fg=COLORS["navy"], font=("Helvetica Neue", 24, "bold")).pack(anchor="w", pady=(4, 12))
-        self.light_progress = ttk.Progressbar(window, length=440, maximum=100)
-        self.light_progress.pack(anchor="w")
-        tk.Label(window, textvariable=self.light_status_var, bg=COLORS["surface"],
-                 fg=COLORS["text"], font=("Helvetica Neue", 12)).pack(anchor="w", pady=(8, 0))
-        self.light_result_label = tk.Label(
-            window, textvariable=self.light_result_var, bg=COLORS["surface"],
-            fg=COLORS["text"], font=("Helvetica Neue", 12), justify="left", wraplength=460,
-        )
-        self.light_result_label.pack(anchor="w", pady=(10, 0))
-        tk.Label(
-            window,
-            text="测的是方向盘上那只指端传感器：先握着，听提示松开 5 秒、再放回去 5 秒，"
-                 "一共十几秒，每换一步会「叮」一声。\n"
-                 "这个传感器测不出稳定的亮度（被隔直电容挡掉了），测的是手指离开那一下"
-                 "读数跳多少、没盖住时饱和多少。车停着就行；天色或地点变了可以重测。",
-            bg=COLORS["surface"], fg=COLORS["muted"], font=("Helvetica Neue", 10),
-            justify="left", wraplength=460,
-        ).pack(anchor="w", pady=(14, 0))
-        buttons = tk.Frame(window, bg=COLORS["surface"])
-        buttons.pack(anchor="e", pady=(16, 0), fill="x")
-        self.light_save_button = ttk.Button(
-            buttons, text="保存", style="Primary.TButton",
-            command=self._save_light_check, state="disabled",
-        )
-        self.light_save_button.pack(side="right")
-        self.light_start_button = ttk.Button(
-            buttons, text="开始", style="Secondary.TButton", command=self._start_light_check,
-        )
-        self.light_start_button.pack(side="right", padx=8)
-        ttk.Button(buttons, text="取消", style="Secondary.TButton",
-                   command=self._close_light_check).pack(side="right")
-        self._refresh_light_window()
-        self._refresh_steering_readout()
-
-    def _refresh_light_window(self) -> None:
-        check = self.light_check
-        if check is None or self.light_window is None:
-            return
-        self.light_step_var.set(self.LIGHT_STEP_TEXT[check.step])
-        self.light_prompt_var.set(check.PROMPTS[check.step])
-        self.light_progress.configure(value=check.progress * 100)
-        if check.no_signal:
-            status = "收不到指端的数据（读数一直是 0）。看一下采集页 Finger 卡片是不是在线。"
-        elif check.step == "ready":
-            status = "握好了点「开始」，然后跟着提示做。" if check.ready_to_start else "正在读握着时的读数……"
-        elif check.step == "done":
-            status = ""
-        else:
-            status = "测量中……" if check.measuring else "等读数稳定……"
-        self.light_status_var.set(status)
-        self.light_start_button.configure(
-            text="重测" if check.step == "done" else "开始",
-            state="normal" if check.ready_to_start and not check.no_signal else "disabled",
-        )
-        if check.step == "done":
-            lines = [
-                f"抬手那一下：{check.jump.describe() if check.jump else '没算出来'}",
-                f"没盖住的 5 秒：{check.exposed.describe() if check.exposed else '—'}",
-                f"握着的 5 秒：{check.covered.describe() if check.covered else '—'}",
-            ]
-            if check.warnings:
-                lines += ["", *[f"⚠ {w}" for w in check.warnings]]
-            else:
-                lines += ["", "✓ 保存后会记进接下来的采集。跳得越狠、没盖住时饱和越多，"
-                              "开车时手指一松、有阴影掠过就越容易饱和。"]
-            self.light_result_var.set("\n".join(lines))
-            self.light_result_label.configure(
-                fg=COLORS["error"] if check.warnings else COLORS["good"]
-            )
-            self.light_save_button.configure(state="normal")
-        else:
-            self.light_result_var.set("")
-            self.light_save_button.configure(state="disabled")
-
-    def _start_light_check(self) -> None:
-        if self.light_check is None or not self.light_check.ready_to_start:
-            return
-        self.light_check.start()
-        self.light_check_started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self._refresh_light_window()
-
-    def _close_light_check(self) -> None:
-        self.light_check = None
-        if self.light_window is not None:
-            self.light_window.destroy()
-            self.light_window = None
-        self._refresh_steering_readout()
-
-    def _save_light_check(self) -> None:
-        check = self.light_check
-        measured = (
-            check.result(self.light_check_started, self.light_check_finished) if check else None
-        )
-        if measured is None:
-            return
-        self.ambient_calibration = measured
-        self._log(f"环境光已校准：{measured.describe()}")
-        self.footer_var.set("环境光已校准，会记进接下来的采集。")
-        self._close_light_check()
-
     def _play_label_sound(self) -> None:
         # 不受「故障提示音」开关管：这一声是告诉副驾"操作被自动结束了"，
         # 和设备报警是两回事。
@@ -1350,45 +1132,6 @@ class PPGCollectorApp:
             summary += f"（{timed_out} 段超时自动结束，请核对）"
         self._log(f"{summary}。时间段表：{path}")
         return [summary, f"标注表：{path}"]
-
-    PPG_NAMES = {"finger": "指端", "wrist": "手腕", "other": "对照"}
-
-    def _save_session_ambient(self, labels: SessionLabels | None, result) -> list[str]:
-        """停止采集后：量每段「手离开方向盘」，连同开车前的环境光校准写进
-        *_环境光.csv；每一路 PPG 的饱和占比记进 session.json。"""
-        channels = {
-            name: np.frombuffer(values, dtype=np.uint16).copy()
-            for name, values in self.session_ppg.items()
-        }
-        self.session_ppg = {}
-        self.hands_off_watch = None
-        if not result.row_count or result.csv_path is None:
-            return []
-        measurements: list[AmbientMeasurement] = []
-        if self.ambient_calibration is not None:
-            measurements.append(self.ambient_calibration)
-        if labels is not None and "finger" in channels:
-            measurements += measure_hands_off(channels["finger"], labels.segments())
-        saturation = saturation_summary(channels)
-        lines = []
-        try:
-            self.recorder.update_metadata(ambient_light={
-                "ppg_saturated_pct": saturation,
-                "hands_off_measured": sum(1 for m in measurements if m.start_row is not None),
-            })
-            if measurements:
-                path = ambient_path_for(result.csv_path)
-                write_ambient_file(path, measurements)
-                lines.append(f"环境光表：{path}")
-                self._log(f"环境光：{len(measurements)} 次测量。表：{path}")
-        except OSError as exc:
-            self._log(f"环境光没有保存成功：{exc}", error=True)
-            return [f"环境光没有保存成功：{exc}"]
-        if saturation:
-            text = "、".join(f"{self.PPG_NAMES[name]} {pct:.1f}%" for name, pct in saturation.items())
-            lines.insert(0, f"PPG 饱和占比：{text}")
-            self._log(f"PPG 饱和占比：{text}")
-        return lines
 
     def _build_subject_row(self, parent: tk.Misc) -> None:
         """Who is driving / who is the reference — recorded per session.
@@ -3283,16 +3026,6 @@ class PPGCollectorApp:
         if self.calibration_wizard is not None:
             if self.calibration_wizard.feed(*wheel) or len(self.calibration_wizard.samples) % 4 == 0:
                 self._refresh_calibration_window()
-        if self.light_check is not None:
-            self.light_check_rows += 1
-            changed = self.light_check.feed(sample.finger)
-            if changed:
-                # 叮一声：开车的人不用盯屏幕，听到就把手指放回去。
-                self._play_label_sound()
-                if self.light_check.step == "done":
-                    self.light_check_finished = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            if changed or self.light_check_rows % 4 == 0:
-                self._refresh_light_window()
         self.last_sample = sample
         self.last_sample_monotonic = now
         self.total_samples += 1
@@ -3311,8 +3044,6 @@ class PPGCollectorApp:
                         sample.system_time,
                     )
                 self.recorder.write_sample(sample, labels)
-                for name, values in self.session_ppg.items():
-                    values.append(max(0, min(65535, int(getattr(sample, name)))))
                 self.last_recorded_timestamp = sample.timestamp_ms
                 self.plot_rows.append(self.recorder.row_count)
             else:
@@ -3852,9 +3583,6 @@ class PPGCollectorApp:
                     "steering_calibration": (
                         self.steering_calibration.to_dict() if self.steering_calibration else None
                     ),
-                    "ambient_calibration": (
-                        self.ambient_calibration.to_dict() if self.ambient_calibration else None
-                    ),
                     "driver": self.driver_var.get().strip(),
                     "other": self.other_person_var.get().strip(),
                     "note": self.session_note_var.get().strip(),
@@ -3871,10 +3599,6 @@ class PPGCollectorApp:
         # 每次采集都从空白开始：换一次采集往往也换了路段，沿用上一次的环境
         # 容易把它错带过来。
         self.session_labels = SessionLabels()
-        self.session_ppg = {
-            name: array("H") for name in ("finger", "wrist", "other") if name in selected_devices
-        }
-        self.hands_off_watch = None
         self._set_label_bar_enabled(True)
         # 停止后不清空：常常要事后回填笔记、对行车视频的时间轴。
         self.start_time_var.set(datetime.now().strftime("%H:%M:%S"))
@@ -3945,7 +3669,6 @@ class PPGCollectorApp:
             file_lines.append(f"跳过重复时间戳：{self.duplicate_timestamps:,} 条")
         if labels is not None:
             file_lines.extend(self._save_session_labels(labels, result))
-        file_lines.extend(self._save_session_ambient(labels, result))
         if result.video_path and result.video_path.exists():
             file_lines.append(f"波形录像：{result.video_path}")
         elif self.recorder.video_error:

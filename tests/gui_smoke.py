@@ -237,9 +237,6 @@ def finish_recording(app: PPGCollectorApp, summary: dict) -> None:
         "操作没有往前多标半秒"
     meta = json.loads((session_directory / "session.json").read_text(encoding="utf-8"))
     assert meta["labels"]["maneuver"]["左转"]["segments"] == 1, meta.get("labels")
-    # 只勾了 finger 和 wheel：饱和占比只有指端这一路；没测环境光就不写环境光表。
-    assert set(meta["ambient_light"]["ppg_saturated_pct"]) == {"finger"}, meta.get("ambient_light")
-    assert not csv_path.with_name(csv_path.stem + "_环境光.csv").exists(), "没测环境光却写了环境光表"
     for buttons in app.label_buttons.values():
         for button in buttons.values():
             assert str(button.cget("state")) == "disabled", "停止后标注按钮应该变灰"

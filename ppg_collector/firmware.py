@@ -12,6 +12,7 @@ from typing import Callable
 import serial
 
 from .sensors import MAX30102, PULSE, SENSORS
+from .timing import DEFAULT_INTERVAL_MS, MAX_INTERVAL_MS, MIN_INTERVAL_MS
 
 
 DEFAULT_ARDUINO_CLI = Path(
@@ -26,6 +27,16 @@ RECEIVER_MAC_PATTERN = re.compile(
     r"uint8_t\s+receiverMac\s*\[\s*\]\s*=\s*\{[^}]*\}\s*;",
     re.MULTILINE,
 )
+SAMPLE_INTERVAL_PATTERN = re.compile(r"const uint32_t SAMPLE_INTERVAL_MS = \d+;")
+SEND_INTERVAL_PATTERN = re.compile(r"#define SEND_INTERVAL_MS \d+")
+ESPNOW_RATE_PATTERN = re.compile(r"#define ESPNOW_RATE_MBPS \d+")
+
+# ESP-NOW 的空中速率（Mbps）。1 是默认值；从机固件里把它换成对应的 PHY 速率。
+ESPNOW_RATES = (1, 2, 6, 12)
+DEFAULT_ESPNOW_RATE = 1
+# 从机发得比 Master 取得略勤一点，各差几毫秒互相错开，免得总在同一时刻抢发。
+SEND_INTERVAL_OFFSETS_MS = {"finger": 2, "other": 3, "wheel": 4, "wrist": 5}
+
 CHIP_LINE_PATTERN = re.compile(
     r"(?:Chip is|Chip type:)\s*([^\r\n]+)",
     re.IGNORECASE,
@@ -133,6 +144,35 @@ class FlashResult:
 
 class FirmwareError(RuntimeError):
     pass
+
+
+def slave_send_interval(target_id: str, sample_interval_ms: int) -> int:
+    return sample_interval_ms - SEND_INTERVAL_OFFSETS_MS[target_id]
+
+
+def inject_timing(source: str, target_id: str, sample_interval_ms: int, espnow_rate_mbps: int) -> str:
+    """把采样间隔（Master）或发送间隔、无线速率（从机）写进固件源码。"""
+    if not MIN_INTERVAL_MS <= sample_interval_ms <= MAX_INTERVAL_MS:
+        raise FirmwareError(f"采样间隔要在 {MIN_INTERVAL_MS}～{MAX_INTERVAL_MS} ms 之间")
+    if espnow_rate_mbps not in ESPNOW_RATES:
+        raise FirmwareError(f"无线速率只能是 {'、'.join(map(str, ESPNOW_RATES))} Mbps")
+    if target_id == "master":
+        replacements = [(SAMPLE_INTERVAL_PATTERN,
+                         f"const uint32_t SAMPLE_INTERVAL_MS = {sample_interval_ms};")]
+    else:
+        replacements = [
+            (SEND_INTERVAL_PATTERN,
+             f"#define SEND_INTERVAL_MS {slave_send_interval(target_id, sample_interval_ms)}"),
+            (ESPNOW_RATE_PATTERN, f"#define ESPNOW_RATE_MBPS {espnow_rate_mbps}"),
+        ]
+    for pattern, replacement in replacements:
+        source, count = pattern.subn(replacement, source, count=1)
+        if count != 1:
+            raise FirmwareError(
+                f"固件里找不到可替换的「{replacement.split('=')[0].split(' ')[1].strip()}」这一行，"
+                "已中止烧录。请检查这一行的写法有没有被改动。"
+            )
+    return source
 
 
 def normalize_mac(value: str) -> str:
@@ -254,6 +294,9 @@ class FirmwareManager:
         self.fqbn = fqbn
         # 烧 Finger / Wrist / Other 时用哪一套固件，在烧录页里选。
         self.ppg_sensor = ppg_sensor
+        # 采样间隔（写进 Master，从机跟着它）和无线速率（写进从机），也在烧录页里选。
+        self.sample_interval_ms = DEFAULT_INTERVAL_MS
+        self.espnow_rate_mbps = DEFAULT_ESPNOW_RATE
 
     def environment_status(self) -> tuple[bool, str]:
         if self.cli_path is None or not self.cli_path.is_file():
@@ -369,7 +412,7 @@ class FirmwareManager:
             if not master_mac:
                 raise FirmwareError("烧录 Slave 前必须先读取 Master MAC")
             source = inject_master_mac(source, master_mac)
-        return source
+        return inject_timing(source, target_id, self.sample_interval_ms, self.espnow_rate_mbps)
 
     def flash(
         self,

@@ -22,6 +22,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from .protocol import FLAG_SENSOR_MAX30102
+from .timing import DEFAULT_INTERVAL_MS, rows_for
 
 PULSE = "pulse"
 MAX30102 = "max30102"
@@ -70,14 +71,16 @@ def all_pinned(sensor: str, values: Sequence[int]) -> bool:
 # 所以显示时减掉 1.5 秒的滑动平均（去直流、也去掉按压造成的慢漂移），再挪到图
 # 中间。只改显示和相关系数，CSV 里存的永远是原始值。
 DISPLAY_CENTER = 2048
-DETREND_POINTS = 31          # 约 1.5 秒（48 ms 一行）：比一拍长，滤不掉脉搏
+DETREND_S = 1.5              # 比一拍长，滤不掉脉搏（48 ms 一行时是 31 个点）
 
 
-def detrend(values: Sequence[float] | np.ndarray) -> np.ndarray:
+def detrend(
+    values: Sequence[float] | np.ndarray, interval_ms: float = DEFAULT_INTERVAL_MS
+) -> np.ndarray:
     x = np.asarray(values, dtype=float)
     if x.size == 0:
         return x
-    k = min(DETREND_POINTS, x.size)
+    k = min(rows_for(DETREND_S, interval_ms), x.size)
     if x.size < 2:
         return x - x
     # 两头按"奇对称"延长：线性漂移会顺着延长出去，窗口边上也减得干净。按端点
@@ -87,15 +90,19 @@ def detrend(values: Sequence[float] | np.ndarray) -> np.ndarray:
     return x - baseline
 
 
-def display_values(sensor: str, values: Sequence[float] | np.ndarray) -> np.ndarray:
+def display_values(
+    sensor: str, values: Sequence[float] | np.ndarray, interval_ms: float = DEFAULT_INTERVAL_MS
+) -> np.ndarray:
     """画到波形图上的值。Pulse Sensor 原样；MAX30102 去直流后挪到图中间。"""
     x = np.asarray(values, dtype=float)
     if sensor != MAX30102:
         return x
-    return DISPLAY_CENTER + detrend(x)
+    return DISPLAY_CENTER + detrend(x, interval_ms)
 
 
-def comparable(sensor: str, values: Sequence[float] | np.ndarray) -> np.ndarray:
+def comparable(
+    sensor: str, values: Sequence[float] | np.ndarray, interval_ms: float = DEFAULT_INTERVAL_MS
+) -> np.ndarray:
     """算相关系数用的值：MAX30102 先去直流，否则几秒里的直流漂移会盖过脉搏。"""
     x = np.asarray(values, dtype=float)
-    return detrend(x) if sensor == MAX30102 else x
+    return detrend(x, interval_ms) if sensor == MAX30102 else x

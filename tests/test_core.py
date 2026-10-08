@@ -12,6 +12,7 @@ import re
 
 import numpy as np
 
+from ppg_collector.timing import interval_from_timestamps, rows_for
 from ppg_collector.sensors import (
     MAX30102,
     PULSE,
@@ -23,6 +24,9 @@ from ppg_collector.sensors import (
 )
 from ppg_collector.protocol import FLAG_SENSOR_MAX30102
 from ppg_collector.firmware import (
+    FirmwareError,
+    inject_timing,
+    slave_send_interval,
     AUTO_BOARD_SELECTION,
     BOARD_PROFILES,
     FIRMWARE_TARGETS,
@@ -34,6 +38,7 @@ from ppg_collector.firmware import (
     stable_options_for_fqbn,
 )
 from ppg_collector.monitor import (
+    packet_loss,
     STATUS_PERIOD_MS,
     HealthLevel,
     HealthMonitor,
@@ -42,6 +47,7 @@ from ppg_collector.monitor import (
 from ppg_collector.protocol import LineKind, csv_columns_for_devices, parse_serial_line
 from ppg_collector.labels import (
     ENVIRONMENT,
+    MANEUVER_PAD_S,
     LABELS_SUFFIX,
     MANEUVER,
     MANEUVER_TIMEOUT_S,
@@ -148,8 +154,43 @@ class FirmwareTests(unittest.TestCase):
             size = re.search(rf"sizeof\({packet}\) == (\d+)", source).group(1)
             self.assertIn(f"sizeof({packet}) == {size}", master)
             # 发送节奏和模拟版一样，几块板错开发、不互相撞。
-            rhythm = re.compile(r"delay\((\d+)\);\s*}\s*$|< (\d+)\) return;")
+            rhythm = re.compile(r"#define SEND_INTERVAL_MS (\d+)")
             self.assertEqual(rhythm.findall(source), rhythm.findall(old), target_id)
+
+    def test_timing_is_written_into_every_board(self) -> None:
+        for sensor in (PULSE, MAX30102):
+            manager = FirmwareManager(ppg_sensor=sensor)
+            manager.sample_interval_ms, manager.espnow_rate_mbps = 32, 6
+            master = manager.prepared_source("master")
+            self.assertIn("const uint32_t SAMPLE_INTERVAL_MS = 32;", master)
+            sends = {}
+            for target_id in ("finger", "wrist", "other", "wheel"):
+                source = manager.prepared_source(target_id, "12:34:56:78:9A:BC")
+                sends[target_id] = int(re.search(r"#define SEND_INTERVAL_MS (\d+)", source).group(1))
+                self.assertIn("#define ESPNOW_RATE_MBPS 6", source)
+                self.assertIn("applyEspNowRate();", source)
+            # 从机都比 Master 略勤一点，而且各不相同（错开发）。
+            self.assertTrue(all(v < 32 for v in sends.values()), sends)
+            self.assertEqual(len(set(sends.values())), 4, sends)
+            self.assertEqual(sends["finger"], slave_send_interval("finger", 32))
+
+    def test_source_files_default_to_the_old_timing(self) -> None:
+        # 源文件原样就是 48 ms、1 Mbps：不经过界面直接用 Arduino IDE 烧也和原来一样。
+        manager = FirmwareManager()
+        self.assertIn("SAMPLE_INTERVAL_MS = 48;", manager.sketch_path("master").read_text(encoding="utf-8"))
+        for target_id in ("finger", "wrist", "other", "wheel"):
+            source = manager.sketch_path(target_id).read_text(encoding="utf-8")
+            self.assertIn(f"#define SEND_INTERVAL_MS {slave_send_interval(target_id, 48)}", source)
+            self.assertIn("#define ESPNOW_RATE_MBPS 1", source)
+
+    def test_bad_timing_is_refused(self) -> None:
+        source = "const uint32_t SAMPLE_INTERVAL_MS = 48;"
+        with self.assertRaises(FirmwareError):
+            inject_timing(source, "master", 5, 1)
+        with self.assertRaises(FirmwareError):
+            inject_timing("#define SEND_INTERVAL_MS 46\n#define ESPNOW_RATE_MBPS 1", "finger", 48, 5)
+        with self.assertRaises(FirmwareError):
+            inject_timing("void setup() {}", "finger", 48, 1)    # 那一行被改没了
 
     def test_wizard_target_order(self) -> None:
         self.assertEqual(
@@ -325,6 +366,38 @@ class MonitorTests(unittest.TestCase):
         monitor.update_sample(changed, monotonic_now=2.6)
         self.assertEqual(monitor.nodes["finger"].link_text, "数据更新中")
         self.assertEqual(monitor.nodes["finger"].change_age_ms, 0)
+
+    def test_status_line_with_received_counts(self) -> None:
+        old = parse_serial_line(STATUS_LINE).payload
+        self.assertIsNone(old.nodes["finger"].received)
+        new = parse_serial_line(STATUS_LINE + ",9,10,11,12").payload
+        self.assertEqual(new.nodes["finger"].received, 9)
+        self.assertEqual(new.nodes["wheel"].received, 12)
+        with self.assertRaises(ValueError):
+            parse_serial_line(STATUS_LINE + ",9,10")
+
+    def test_packet_loss_over_the_last_seconds(self) -> None:
+        monitor = HealthMonitor()
+
+        def status(t, seq, received):
+            line = f"@STATUS,1000,12,18,16,22,5,7,5,6,4060,3920,3750,3640,{seq},11,12,13,{received},11,12,13"
+            monitor.update_status(parse_serial_line(line).payload, monotonic_now=t)
+
+        # 0.5 秒发 22 个、收到 20 个：丢 2/22 ≈ 9.1%。
+        for k in range(10):
+            status(1.0 + 0.5 * k, 100 + 22 * k, 50 + 20 * k)
+        self.assertAlmostEqual(monitor.nodes["finger"].loss_percent, 9.1, delta=0.1)
+        self.assertIsNone(monitor.nodes["wrist"].loss_percent)      # 那一路计数没动
+        # 从机重启：序号从头来，不能算出负数或者 100%。
+        status(6.5, 3, 300)
+        self.assertIsNone(monitor.nodes["finger"].loss_percent)
+        self.assertEqual(packet_loss(100, 100), 0.0)
+        self.assertIsNone(packet_loss(3, 3))
+
+    def test_old_master_reports_no_loss(self) -> None:
+        monitor = HealthMonitor()
+        monitor.update_status(parse_serial_line(STATUS_LINE).payload, monotonic_now=1.0)
+        self.assertIsNone(monitor.nodes["finger"].loss_percent)
 
     def _pinned(self, values: list[int], status: str | None = None) -> str:
         monitor = HealthMonitor(flat_seconds=1.0)
@@ -927,6 +1000,16 @@ class SteeringTests(unittest.TestCase):
         self.assertLess(error, 1.0)
         self.assertEqual(wizard.warnings, [])
 
+    def test_wizard_follows_the_sample_interval(self) -> None:
+        # 烧成 96 ms 一行：同样的动作行数只有一半，向导要按秒判断，照样走完。
+        self.RATE = 1000 / 96
+        wizard = CalibrationWizard(96)
+        for x, y, z in self.accel(self.sweep()):
+            wizard.feed(x, y, z)
+        self.assertEqual(wizard.step, "done")
+        self.assertAlmostEqual(wizard.result.left_lock_deg, 520, delta=4)
+        self.assertEqual((wizard.still_window, wizard.hold_rows), (10, 5))
+
     def test_wizard_warns_when_not_turned_to_full_lock(self) -> None:
         wizard = self.calibrate(left=120, right=110)
         self.assertTrue(any("没打满" in w for w in wizard.warnings), wizard.warnings)
@@ -1128,6 +1211,39 @@ class SensorTests(unittest.TestCase):
             (Path(tmp) / "session.json").write_text(
                 json.dumps({"ppg_sensors": {"other": MAX30102}}), encoding="utf-8")
             self.assertEqual(session_sensors(csv_path, values)["other"], MAX30102)
+
+
+class TimingTests(unittest.TestCase):
+    """采样间隔是烧录时定的；凡是按秒算的窗口都要跟着实际间隔走。"""
+
+    def test_rows_and_interval(self) -> None:
+        self.assertEqual(rows_for(0.5), 10)            # 48 ms 时和原来一样
+        self.assertEqual(rows_for(0.5, 96), 5)
+        self.assertEqual(rows_for(0.01, 96), 1)
+        self.assertEqual(interval_from_timestamps([0, 32, 64, 96, 160, 192]), 32)
+        self.assertEqual(interval_from_timestamps([5]), 48)
+
+    def test_label_padding_is_half_a_second_at_any_rate(self) -> None:
+        labels = SessionLabels(rows_for(MANEUVER_PAD_S, 96))
+        times = [(i * 96, f"t{i}") for i in range(1, 30)]
+        for row, (ms, when) in enumerate(times[:20], start=1):
+            labels.on_row(row, ms, when)
+        labels.press(MANEUVER, "左转", 0.0)
+        labels.on_row(21, 21 * 96, "t21")
+        [segment] = labels.segments()
+        self.assertEqual(21 - segment.first_row, 5)    # 5 行 × 96 ms = 0.48 s
+
+    def test_duration_comes_from_master_timestamps(self) -> None:
+        sample = parse_serial_line(SAMPLE_LINE).payload
+        with tempfile.TemporaryDirectory() as temporary:
+            recorder = SessionRecorder()
+            recorder.start(Path(temporary), "间隔", False)
+            for i in range(51):
+                recorder.write_sample(replace(sample, timestamp_ms=1000 + 96 * i))
+            recorder.stop()
+            meta = json.loads((recorder.session_directory / "session.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["duration_seconds"], 4.8)
+        self.assertEqual(meta["sample_interval_ms"], 96)
 
 
 class SettingsTests(unittest.TestCase):

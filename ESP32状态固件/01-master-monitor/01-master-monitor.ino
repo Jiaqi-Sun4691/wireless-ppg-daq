@@ -74,13 +74,14 @@ struct NodeState {
   uint32_t sequence;
   int16_t batteryMv;
   int16_t flags;
+  uint32_t received;   // 一共收到多少个包。和从机的包序号一比，就知道丢了多少
 };
 
 NodeState nodeStates[4] = {
-  {false, 0, 0, -1, -1},
-  {false, 0, 0, -1, -1},
-  {false, 0, 0, -1, -1},
-  {false, 0, 0, -1, -1}
+  {false, 0, 0, -1, -1, 0},
+  {false, 0, 0, -1, -1, 0},
+  {false, 0, 0, -1, -1, 0},
+  {false, 0, 0, -1, -1, 0}
 };
 
 int fingerValue = -1;
@@ -95,6 +96,7 @@ int16_t wheel_gx = 0, wheel_gy = 0, wheel_gz = 0;
 uint32_t lastSampleTime = 0;
 uint32_t lastStatusTime = 0;
 uint32_t lastMacTime = 0;
+// 采样间隔：在烧录页里选，烧录时自动改这一行，格式别动。CSV 一秒多少行由它决定。
 const uint32_t SAMPLE_INTERVAL_MS = 48;
 const uint32_t STATUS_INTERVAL_MS = 500;
 const uint32_t MAC_INTERVAL_MS = 2000;
@@ -110,6 +112,7 @@ void updateNode(uint8_t nodeId, uint8_t flags, int batteryMv, uint32_t sequence)
   nodeStates[nodeId].flags = flags;
   nodeStates[nodeId].batteryMv = batteryMv;
   nodeStates[nodeId].sequence = sequence;
+  nodeStates[nodeId].received++;
 }
 
 void onDataRecv(const esp_now_recv_info *info, const uint8_t *data, int len) {
@@ -189,9 +192,9 @@ uint32_t packetAge(uint8_t nodeId, uint32_t now) {
 }
 
 void printStatus(uint32_t now) {
-  // @STATUS,time,4 ages,4 flags,4 battery mV,4 sequence numbers
+  // @STATUS,time,4 ages,4 flags,4 battery mV,4 sequence numbers,4 received counts
   Serial.printf(
-    "@STATUS,%lu,%lu,%lu,%lu,%lu,%d,%d,%d,%d,%d,%d,%d,%d,%lu,%lu,%lu,%lu\n",
+    "@STATUS,%lu,%lu,%lu,%lu,%lu,%d,%d,%d,%d,%d,%d,%d,%d,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
     (unsigned long)now,
     (unsigned long)packetAge(NODE_FINGER, now),
     (unsigned long)packetAge(NODE_WRIST, now),
@@ -208,7 +211,11 @@ void printStatus(uint32_t now) {
     (unsigned long)nodeStates[NODE_FINGER].sequence,
     (unsigned long)nodeStates[NODE_WRIST].sequence,
     (unsigned long)nodeStates[NODE_OTHER].sequence,
-    (unsigned long)nodeStates[NODE_WHEEL].sequence
+    (unsigned long)nodeStates[NODE_WHEEL].sequence,
+    (unsigned long)nodeStates[NODE_FINGER].received,
+    (unsigned long)nodeStates[NODE_WRIST].received,
+    (unsigned long)nodeStates[NODE_OTHER].received,
+    (unsigned long)nodeStates[NODE_WHEEL].received
   );
 }
 

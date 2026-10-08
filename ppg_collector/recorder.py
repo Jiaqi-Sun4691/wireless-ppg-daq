@@ -111,6 +111,8 @@ class SessionRecorder:
             else None
         )
         self.row_count = 0
+        self.first_timestamp_ms: int | None = None
+        self.last_timestamp_ms: int | None = None
         self.video_error = None
         self.selected_devices = tuple(
             DEVICE_IDS if selected_devices is None else selected_devices
@@ -177,6 +179,9 @@ class SessionRecorder:
             )
         )
         self.row_count += 1
+        if self.first_timestamp_ms is None:
+            self.first_timestamp_ms = sample.timestamp_ms
+        self.last_timestamp_ms = sample.timestamp_ms
         # The original collector flushes every row. At about 20 Hz this is
         # inexpensive and minimizes data loss after a cable disconnect.
         self._file.flush()
@@ -222,7 +227,11 @@ class SessionRecorder:
         if self.row_count and self.session_directory is not None:
             self.metadata["ended_at"] = datetime.now().isoformat(timespec="seconds")
             self.metadata["rows"] = self.row_count
-            self.metadata["duration_seconds"] = round(self.row_count * 0.048, 1)
+            # 时长和采样间隔都按 Master 的时间戳算：采样间隔是烧录时定的，不一定是 48 ms。
+            span_ms = (self.last_timestamp_ms or 0) - (self.first_timestamp_ms or 0)
+            self.metadata["duration_seconds"] = round(span_ms / 1000, 1)
+            if self.row_count > 1 and span_ms > 0:
+                self.metadata["sample_interval_ms"] = round(span_ms / (self.row_count - 1), 2)
             self._write_metadata()
 
         result = RecordingResult(

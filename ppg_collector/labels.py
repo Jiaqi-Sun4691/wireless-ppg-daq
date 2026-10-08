@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 
 from .protocol import LABEL_COLUMNS
+from .timing import rows_for
 
 ENVIRONMENT, MANEUVER = LABEL_COLUMNS
 GROUP_NAMES = {ENVIRONMENT: "环境", MANEUVER: "操作"}
@@ -46,7 +47,7 @@ MANEUVER_TIMEOUT_S = 30.0
 # 人按按钮总比真实动作慢一点，所以操作往前多标半秒、往后多标半秒，留点余地。
 # 只对操作生效：环境是一段接一段连着的，前后多标会侵占相邻那一段。
 MANEUVER_PAD_S = 0.5
-PAD_ROWS = round(MANEUVER_PAD_S * 1000 / 48)    # 采集节奏 48 ms 一行
+PAD_ROWS = rows_for(MANEUVER_PAD_S)    # 48 ms 一行时；换了采样率由界面按实际间隔算
 UNDO_DEPTH = 50
 
 # 会话文件夹里的时间段表。它也是 .csv，扫描历史采集时要认得它，别当成一次采集。
@@ -173,10 +174,10 @@ class Track:
 class SessionLabels:
     """一次采集的全部标注。"""
 
-    def __init__(self) -> None:
+    def __init__(self, pad_rows: int = PAD_ROWS) -> None:
         self.tracks: dict[str, Track] = {
             ENVIRONMENT: Track(ENVIRONMENT, toggle=False),
-            MANEUVER: Track(MANEUVER, toggle=True, pad_rows=PAD_ROWS),
+            MANEUVER: Track(MANEUVER, toggle=True, pad_rows=pad_rows),
         }
         self._undo: list[tuple[dict[str, Track], str]] = []
         self.times: list[tuple[int, str]] = []

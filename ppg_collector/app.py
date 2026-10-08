@@ -16,14 +16,17 @@ from matplotlib.figure import Figure
 
 from .firmware import (
     AUTO_BOARD_SELECTION,
+    DEFAULT_ESPNOW_RATE,
     DEFAULT_FQBN,
+    ESPNOW_RATES,
     FIRMWARE_TARGETS,
     FirmwareManager,
     FlashResult,
     mac_to_cpp_initializer,
     normalize_mac,
+    slave_send_interval,
 )
-from .monitor import STATUS_PERIOD_MS, HealthLevel, HealthMonitor, NodeHealth
+from .monitor import STATUS_PERIOD_MS, HealthLevel, HealthMonitor, NodeHealth, packet_loss
 from .protocol import (
     DEVICE_IDS,
     DEVICE_LABELS,
@@ -61,6 +64,7 @@ from .labels import (
     ENVIRONMENT,
     GROUP_NAMES,
     MANEUVER,
+    MANEUVER_PAD_S,
     MANEUVER_TIMEOUT_S,
     SessionLabels,
     labels_path_for,
@@ -80,6 +84,13 @@ from .steering import (
 from .recorder import SessionRecorder, configure_ffmpeg
 from .serial_io import ReplayWorker, SerialEvent, SerialWorker, available_ports
 from .settings import AppSettings, load_settings, save_settings
+from .timing import (
+    DEFAULT_INTERVAL_MS,
+    INTERVAL_CHOICES_MS,
+    describe_interval,
+    interval_from_timestamps,
+    rows_for,
+)
 
 
 APP_TITLE = "PPG 多设备采集控制台"
@@ -356,6 +367,18 @@ class PPGCollectorApp:
             saved_firmware_board = AUTO_BOARD_SELECTION
         saved_sensor = self.settings.ppg_sensor if self.settings.ppg_sensor in SENSORS else PULSE
         self.firmware_manager = FirmwareManager(fqbn=DEFAULT_FQBN, ppg_sensor=saved_sensor)
+        self.firmware_manager.sample_interval_ms = (
+            self.settings.sample_interval_ms
+            if self.settings.sample_interval_ms in INTERVAL_CHOICES_MS else DEFAULT_INTERVAL_MS
+        )
+        self.firmware_manager.espnow_rate_mbps = (
+            self.settings.espnow_rate_mbps
+            if self.settings.espnow_rate_mbps in ESPNOW_RATES else DEFAULT_ESPNOW_RATE
+        )
+        # 采集开始时每块板的 (包序号, 收到的包数)，停止时算整次采集的丢包率；
+        # 以及采集中最近 10 秒丢包率的最高值。
+        self.loss_start: dict[str, tuple[int, int]] = {}
+        self.loss_peak: dict[str, float] = {}
         self.firmware_events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.firmware_thread: threading.Thread | None = None
         self.firmware_busy = False
@@ -404,6 +427,12 @@ class PPGCollectorApp:
             value=saved_firmware_board
         )
         self.firmware_sensor_var = tk.StringVar(value=SENSORS[saved_sensor].name)
+        self.firmware_interval_var = tk.StringVar(
+            value=describe_interval(self.firmware_manager.sample_interval_ms)
+        )
+        self.firmware_rate_var = tk.StringVar(
+            value=self._rate_text(self.firmware_manager.espnow_rate_mbps)
+        )
         self.firmware_sensor_hint_var = tk.StringVar(value="")
         self.master_mac_var = tk.StringVar(value=self.settings.master_mac)
         self.mac_check_var = tk.StringVar(value="")
@@ -928,7 +957,7 @@ class PPGCollectorApp:
         if self.calibration_window is not None:
             self.calibration_window.lift()
             return
-        self.calibration_wizard = CalibrationWizard()
+        self.calibration_wizard = CalibrationWizard(self._row_interval_ms())
         window = tk.Toplevel(self.root)
         window.title("方向盘校准")
         window.configure(bg=COLORS["surface"], padx=28, pady=22)
@@ -1014,7 +1043,7 @@ class PPGCollectorApp:
             self.calibration_save_button.configure(state="disabled")
 
     def _restart_steering_calibration(self) -> None:
-        self.calibration_wizard = CalibrationWizard()
+        self.calibration_wizard = CalibrationWizard(self._row_interval_ms())
         self._refresh_calibration_window()
 
     def _close_steering_calibration(self) -> None:
@@ -1029,7 +1058,7 @@ class PPGCollectorApp:
         if wizard is None or wizard.result is None:
             return
         self.steering_calibration = wizard.result
-        self.steering_tracker = SteeringTracker(wizard.result)
+        self.steering_tracker = SteeringTracker(wizard.result, self._row_interval_ms())
         self.settings.steering_calibration = wizard.result.to_dict()
         try:
             save_settings(self.settings)
@@ -1784,7 +1813,7 @@ class PPGCollectorApp:
             return
 
         # 渲染大约要采集时长的三分之一，值得先说一声再开始。
-        minutes = session.row_count * 0.048 / 60
+        minutes = session.seconds / 60
         # 重建写的是 <名字>_重建.mp4，采集时实时录的那份不受影响，两份共存。
         if session.is_rebuilt:
             existing = "\n这次已经重建过，重新生成会覆盖上次重建的结果。\n"
@@ -2039,6 +2068,39 @@ class PPGCollectorApp:
         ).grid(row=2, column=2, columnspan=3, sticky="w", pady=(10, 0))
         self._refresh_firmware_sensor_hint()
 
+        tk.Label(
+            configuration,
+            text="采样间隔",
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            font=("Helvetica Neue", 10, "bold"),
+        ).grid(row=3, column=0, sticky="w", pady=(10, 0))
+        self.firmware_interval_combo = ttk.Combobox(
+            configuration,
+            textvariable=self.firmware_interval_var,
+            values=[describe_interval(ms) for ms in INTERVAL_CHOICES_MS],
+            state="readonly",
+            width=31,
+        )
+        self.firmware_interval_combo.grid(row=3, column=1, sticky="ew", padx=(8, 18), pady=(10, 0))
+        self.firmware_interval_combo.bind("<<ComboboxSelected>>", self._on_firmware_timing_selected)
+        tk.Label(
+            configuration,
+            text="无线速率",
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            font=("Helvetica Neue", 10, "bold"),
+        ).grid(row=3, column=2, sticky="w", pady=(10, 0))
+        self.firmware_rate_combo = ttk.Combobox(
+            configuration,
+            textvariable=self.firmware_rate_var,
+            values=[self._rate_text(mbps) for mbps in ESPNOW_RATES],
+            state="readonly",
+            width=27,
+        )
+        self.firmware_rate_combo.grid(row=3, column=3, sticky="ew", padx=8, pady=(10, 0))
+        self.firmware_rate_combo.bind("<<ComboboxSelected>>", self._on_firmware_timing_selected)
+
         columns = ("step", "device", "status")
         self.firmware_tree = ttk.Treeview(
             page,
@@ -2271,6 +2333,51 @@ class PPGCollectorApp:
         )
         self._update_firmware_instruction()
 
+    def _timing_line(self, target_id: str) -> str:
+        manager = self.firmware_manager
+        if target_id == "master":
+            return f"采样间隔：{describe_interval(manager.sample_interval_ms)}\n"
+        send = slave_send_interval(target_id, manager.sample_interval_ms)
+        return (f"发送间隔：{send} ms（采样间隔 {manager.sample_interval_ms} ms）　"
+                f"无线速率：{self._rate_text(manager.espnow_rate_mbps)}\n")
+
+    def _on_firmware_timing_selected(self, _event=None) -> None:
+        """改了采样间隔或无线速率：记下来，并把要重烧的板的勾清掉。"""
+        manager = self.firmware_manager
+        interval = next(
+            (ms for ms in INTERVAL_CHOICES_MS if describe_interval(ms) == self.firmware_interval_var.get()),
+            manager.sample_interval_ms,
+        )
+        rate = next(
+            (mbps for mbps in ESPNOW_RATES if self._rate_text(mbps) == self.firmware_rate_var.get()),
+            manager.espnow_rate_mbps,
+        )
+        # 采样间隔：Master 按它输出，从机按它错开着发，五块都要重烧。
+        # 无线速率：只有从机在发，四块从机重烧。
+        stale: set[str] = set()
+        if interval != manager.sample_interval_ms:
+            stale |= {t.target_id for t in FIRMWARE_TARGETS}
+            self._append_firmware_log(
+                f"采样间隔改为 {describe_interval(interval)}。五块都要重烧才生效。"
+            )
+        if rate != manager.espnow_rate_mbps:
+            stale |= {t.target_id for t in FIRMWARE_TARGETS if t.target_id != "master"}
+            self._append_firmware_log(
+                f"无线速率改为 {self._rate_text(rate)}。四块从机要重烧才生效；Master 只收不发，不用重烧。"
+            )
+        if not stale:
+            return
+        manager.sample_interval_ms, manager.espnow_rate_mbps = interval, rate
+        self.settings.sample_interval_ms, self.settings.espnow_rate_mbps = interval, rate
+        try:
+            save_settings(self.settings)
+        except OSError as exc:
+            self._append_firmware_log(f"设置没有保存：{exc}")
+        for target_id in stale & self.firmware_completed:
+            self.firmware_completed.discard(target_id)
+            self._set_firmware_tree_status(target_id, "等待")
+        self._update_firmware_instruction()
+
     def _open_firmware_folder(self) -> None:
         """Open the editable firmware sources in Finder.
 
@@ -2372,6 +2479,8 @@ class PPGCollectorApp:
             self.firmware_port_combo.configure(state=state)
             self.firmware_fqbn_combo.configure(state=state)
             self.firmware_sensor_combo.configure(state=state)
+            self.firmware_interval_combo.configure(state=state)
+            self.firmware_rate_combo.configure(state=state)
             self.master_mac_entry.configure(state=state)
             return
 
@@ -2382,6 +2491,8 @@ class PPGCollectorApp:
         self.firmware_port_combo.configure(state="readonly")
         self.firmware_fqbn_combo.configure(state="normal")
         self.firmware_sensor_combo.configure(state="readonly")
+        self.firmware_interval_combo.configure(state="readonly")
+        self.firmware_rate_combo.configure(state="readonly")
         self.master_mac_entry.configure(state="normal")
         if self.firmware_environment_ok and self.firmware_step_index < len(FIRMWARE_TARGETS):
             self.firmware_action_button.configure(state="normal")
@@ -2459,6 +2570,7 @@ class PPGCollectorApp:
             f"串口：{port}\n"
             f"开发板：{board_selection}\n"
             f"{sensor_line}"
+            f"{self._timing_line(target.target_id)}"
             "稳定参数：115200 上传速度、DIO Flash 模式\n\n"
             "烧录期间请不要拔线或关闭程序。",
         )
@@ -3153,6 +3265,26 @@ class PPGCollectorApp:
         else:
             self.plot_rows.append(None)
 
+    def _recording_loss(self) -> dict[str, float]:
+        """整次采集每块板丢了百分之几：开始和停止时的计数一减。"""
+        found = {}
+        for node_id in self.active_recording_devices:
+            start, end = self.loss_start.get(node_id), self.monitor.latest_counters(node_id)
+            if start is None or end is None:
+                continue
+            value = packet_loss(end[0] - start[0], end[1] - start[1])
+            if value is not None:
+                found[node_id] = value
+        return found
+
+    @staticmethod
+    def _rate_text(mbps: int) -> str:
+        return "1 Mbps（默认，最稳）" if mbps == 1 else f"{mbps} Mbps"
+
+    def _row_interval_ms(self) -> float:
+        """Master 实际多久一行：看最近几百行的时间戳。采样间隔是烧录时定的。"""
+        return interval_from_timestamps(self.plot_timestamps)
+
     def _set_ppg_sensor(self, name: str, sensor: str) -> None:
         if self.ppg_sensors[name] == sensor:
             return
@@ -3258,9 +3390,10 @@ class PPGCollectorApp:
             f"System time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
         )
         self._refresh_correlations()
+        interval = self._row_interval_ms()
         for key, line in self.plot_lines.items():
             sensor = self.ppg_sensors[key]
-            values = display_values(sensor, list(self.plot_data[key]))
+            values = display_values(sensor, list(self.plot_data[key]), interval)
             if len(values) < self.ORIGINAL_PLOT_WINDOW:
                 # 原脚本开头补 0；MAX30102 去直流后中间才是"零"，补 0 会画出一道
                 # 竖线，留空。
@@ -3285,6 +3418,8 @@ class PPGCollectorApp:
         self._check_device_alerts(now)
         if self.session_labels is not None:
             self._refresh_label_bar(now)
+        if self.steering_tracker is not None:
+            self.steering_tracker.interval_ms = self._row_interval_ms()
         self._refresh_steering_readout()
 
         rate = self._sample_rate(now)
@@ -3625,6 +3760,10 @@ class PPGCollectorApp:
             if node.change_age_ms is None
             else f"距上次数据变化：{self._format_age_ms(node.change_age_ms)}"
         )
+        if node.loss_percent is not None:
+            age += f"　·　丢包 {node.loss_percent:.1f}%"
+            if self.recorder.active:
+                self.loss_peak[node_id] = max(self.loss_peak.get(node_id, 0.0), node.loss_percent)
         self.device_cards[node_id].update_state(
             node.level,
             node.link_text,
@@ -3720,9 +3859,15 @@ class PPGCollectorApp:
             return
 
         self.recording_started_at = time.monotonic()
+        self.loss_start = {
+            node_id: counters for node_id in DEVICE_IDS
+            if (counters := self.monitor.latest_counters(node_id)) is not None
+        }
+        self.loss_peak = {}
         # 每次采集都从空白开始：换一次采集往往也换了路段，沿用上一次的环境
         # 容易把它错带过来。
-        self.session_labels = SessionLabels()
+        # 操作前后各补半秒：按这台 Master 实际的采样间隔换成行数。
+        self.session_labels = SessionLabels(rows_for(MANEUVER_PAD_S, self._row_interval_ms()))
         self._set_label_bar_enabled(True)
         # 停止后不清空：常常要事后回填笔记、对行车视频的时间轴。
         self.start_time_var.set(datetime.now().strftime("%H:%M:%S"))
@@ -3795,10 +3940,19 @@ class PPGCollectorApp:
             file_lines.extend(self._save_session_labels(labels, result))
         if result.row_count:
             # 开始时 @STATUS 可能还没到，以停止时认出来的为准。
+            loss = self._recording_loss()
             try:
-                self.recorder.update_metadata(ppg_sensors=self._recorded_sensors())
+                self.recorder.update_metadata(
+                    ppg_sensors=self._recorded_sensors(),
+                    packet_loss_pct=loss or None,
+                    packet_loss_peak_pct=dict(self.loss_peak) or None,
+                )
             except OSError as exc:
-                self._log(f"传感器类型没写进 session.json：{exc}", error=True)
+                self._log(f"传感器类型、丢包率没写进 session.json：{exc}", error=True)
+            if loss:
+                text = "、".join(f"{DEVICE_LABELS[k]} {v:.1f}%" for k, v in loss.items())
+                file_lines.append(f"丢包率：{text}")
+                self._log(f"本次采集丢包率：{text}")
         if result.video_path and result.video_path.exists():
             file_lines.append(f"波形录像：{result.video_path}")
         elif self.recorder.video_error:
@@ -3929,8 +4083,11 @@ class PPGCollectorApp:
 
         timestamps = np.asarray(self.plot_timestamps, dtype=float)
         mask = timestamps >= timestamps[-1] - self.ORIGINAL_SIM_WINDOW_MS
+        interval = self._row_interval_ms()
         finger, wrist, other = (
-            comparable(self.ppg_sensors[key], np.asarray(self.plot_data[key], dtype=float)[mask])
+            comparable(
+                self.ppg_sensors[key], np.asarray(self.plot_data[key], dtype=float)[mask], interval
+            )
             for key in ("finger", "wrist", "other")
         )
 

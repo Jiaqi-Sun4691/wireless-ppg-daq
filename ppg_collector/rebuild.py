@@ -48,6 +48,7 @@ from .plot import (
 )
 from .recorder import configure_ffmpeg
 from .sensors import ANALOG_FULL_SCALE, MAX30102, PULSE, SENSORS, comparable, display_values
+from .timing import interval_from_timestamps
 
 FPS = 20
 # 分段少于这个帧数就不值得单起一个进程（启动 + 拼接的开销更大）。
@@ -173,6 +174,7 @@ def render_range(
     """
     timestamps, values, wall = load_session(csv_path)
     sensors = session_sensors(csv_path, values)
+    interval_ms = interval_from_timestamps(timestamps[:2000])
     parts = build_ppg_figure(figsize=(WIDTH / DPI, HEIGHT / DPI), dpi=DPI)
     parts.status_text.set_text("Status: RECORDING")
     parts.axis.set_ylabel(amplitude_label(sensors.values()))
@@ -201,7 +203,8 @@ def render_range(
 
             recent = timestamps[start:end] >= timestamps[end - 1] - SIM_WINDOW_MS
             finger, wrist, other = (
-                comparable(sensors[key], values[key][start:end][recent]) for key in CHANNEL_KEYS
+                comparable(sensors[key], values[key][start:end][recent], interval_ms)
+                for key in CHANNEL_KEYS
             )
             parts.corr_texts["fw"].set_text(
                 f"Finger ↔ Wrist: {format_correlation(correlation(finger, wrist))}")
@@ -211,7 +214,7 @@ def render_range(
                 f"Wrist ↔ Other: {format_correlation(correlation(wrist, other))}")
 
             for key in CHANNEL_KEYS:
-                series = display_values(sensors[key], values[key][start:end])
+                series = display_values(sensors[key], values[key][start:end], interval_ms)
                 if series.size < PLOT_WINDOW:
                     # 开头窗口没填满：那段数据从没进过 CSV，留空而不是补 0。
                     series = np.concatenate(

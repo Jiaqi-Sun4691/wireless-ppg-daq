@@ -37,6 +37,10 @@ class AppSettings:
     # 烧录页里选的 PPG 传感器（"pulse" / "max30102"），决定 Finger / Wrist / Other
     # 烧哪一套固件。界面显示按从机实际报上来的为准，见 sensors.py。
     ppg_sensor: str = "pulse"
+    # 烧录时写进固件：Master 多久输出一行（ms），从机用多快的无线速率（Mbps）。
+    # 要改就重烧。
+    sample_interval_ms: int = 48
+    espnow_rate_mbps: int = 1
 
 
 def settings_path() -> Path:

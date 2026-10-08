@@ -42,6 +42,8 @@ class NodeHealth:
     age_ms: int | None = None
     sequence: int | None = None
     flags: int | None = None
+    # 最近 LOSS_WINDOW_S 秒的丢包率（%）。旧版 Master 不报收包数，就是 None。
+    loss_percent: float | None = None
     enhanced: bool = False
     change_age_ms: int | None = None
     component_change_age_ms: dict[str, int | None] = field(default_factory=dict)
@@ -101,6 +103,20 @@ def battery_percentage(millivolts: int | None) -> int | None:
     return None
 
 
+# 丢包率：从机每发一个包序号加一，Master 每收到一个包计数加一。同一段时间里
+# 两者的增量一比就是丢了多少。和「数据延迟 / 离线」不是一回事：那两个看的是
+# 多久没收到包，每 5 个丢 1 个时下一个包几十毫秒后就到了，卡片照样是绿的。
+LOSS_WINDOW_S = 10.0
+LOSS_MIN_PACKETS = 5        # 窗口里发出的包少于这么多，不算（刚连上、刚重启）
+
+
+def packet_loss(sent: int, received: int) -> float | None:
+    """发了 sent 个、收到 received 个，丢了百分之几。"""
+    if sent < LOSS_MIN_PACKETS or received < 0:
+        return None
+    return round(min(100.0, max(0.0, 100.0 * (1 - received / sent))), 1)
+
+
 class HealthMonitor:
     def __init__(
         self,
@@ -114,6 +130,10 @@ class HealthMonitor:
             for node_id in NODE_INFO
         }
         self.windows = {node_id: SignalWindow() for node_id in NODE_INFO}
+        # 每块板最近的 (时刻, 包序号, 收到的包数)，算丢包率用。
+        self.counters: dict[str, deque[tuple[float, int, int]]] = {
+            node_id: deque() for node_id in NODE_INFO
+        }
         self.last_status_monotonic: float | None = None
         self.last_sample_monotonic: float | None = None
         self.enhanced_protocol_seen = False
@@ -223,6 +243,7 @@ class HealthMonitor:
             node.age_ms = telemetry.age_ms
             node.flags = telemetry.flags
             node.sequence = telemetry.sequence
+            node.loss_percent = self._update_loss(node_id, telemetry, now)
 
             battery_valid = bool(
                 telemetry.flags is not None
@@ -360,6 +381,24 @@ class HealthMonitor:
         if node_id == "wrist" and all(all(axis == 0 for axis in row[1:]) for row in values):
             return (HealthLevel.WARNING, "PPG 有数据，IMU 全零")
         return None
+
+    def _update_loss(self, node_id: str, telemetry, now: float) -> float | None:
+        history = self.counters[node_id]
+        if telemetry.sequence is None or telemetry.received is None:
+            history.clear()
+            return None
+        if history and (telemetry.sequence < history[-1][1] or telemetry.received < history[-1][2]):
+            history.clear()                 # 从机或 Master 重启过，计数从头来
+        history.append((now, telemetry.sequence, telemetry.received))
+        while history and now - history[0][0] > LOSS_WINDOW_S:
+            history.popleft()
+        _, first_seq, first_received = history[0]
+        return packet_loss(telemetry.sequence - first_seq, telemetry.received - first_received)
+
+    def latest_counters(self, node_id: str) -> tuple[int, int] | None:
+        """这块板最新的 (包序号, 收到的包数)，整次采集的丢包率用。"""
+        history = self.counters[node_id]
+        return (history[-1][1], history[-1][2]) if history else None
 
     def ppg_sensor(self, node_id: str, recent: list[int] | None = None) -> str:
         """这一路 PPG 用的是哪种传感器：先看 @STATUS 的 flags，再看读数。"""

@@ -182,6 +182,8 @@ class NodeTelemetry:
     flags: int | None
     battery_mv: int | None
     sequence: int | None
+    # Master 一共收到这块板多少个包。旧版 Master 不报（状态行只有 18 项）。
+    received: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,8 +226,9 @@ def parse_serial_line(line: str, received_at: datetime | None = None) -> ParsedL
     parts = [part.strip() for part in text.split(",")]
 
     if parts[0] == "@STATUS":
-        if len(parts) != 18:
-            raise ValueError(f"状态行应有 18 项，实际为 {len(parts)} 项")
+        # 18 项是旧版 Master；22 项多了每块板收到的包数，用来算丢包率。
+        if len(parts) not in (18, 22):
+            raise ValueError(f"状态行应有 18 或 22 项，实际为 {len(parts)} 项")
 
         master_timestamp_ms = int(parts[1])
         node_names = ("finger", "wrist", "other", "wheel")
@@ -233,12 +236,17 @@ def parse_serial_line(line: str, received_at: datetime | None = None) -> ParsedL
         flags = parts[6:10]
         batteries = parts[10:14]
         sequences = parts[14:18]
+        received = parts[18:22] if len(parts) == 22 else [None] * 4
         nodes = {
             name: NodeTelemetry(
                 age_ms=_parse_age(ages[index]),
                 flags=_parse_optional_nonnegative(flags[index]),
                 battery_mv=_parse_optional_nonnegative(batteries[index]),
                 sequence=_parse_optional_nonnegative(sequences[index]),
+                received=(
+                    None if received[index] is None
+                    else _parse_optional_nonnegative(received[index])
+                ),
             )
             for index, name in enumerate(node_names)
         }

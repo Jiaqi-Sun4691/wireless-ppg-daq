@@ -82,10 +82,18 @@ class SessionFile:
         return "、".join(names) if names else "—"
 
     @property
+    def seconds(self) -> float:
+        """时长。新采集按 session.json 里用时间戳算的；旧的没有，按当时固定的 48 ms 一行估。"""
+        recorded = (self.meta or {}).get("duration_seconds")
+        if isinstance(recorded, (int, float)) and recorded > 0:
+            return float(recorded)
+        return self.row_count * 0.048
+
+    @property
     def duration_text(self) -> str:
         if self.row_count <= 1:
             return "—"
-        seconds = self.row_count * 0.048        # master outputs every 48 ms
+        seconds = self.seconds
         if seconds < 60:
             return f"{seconds:.0f} 秒"
         return f"{seconds / 60:.1f} 分"

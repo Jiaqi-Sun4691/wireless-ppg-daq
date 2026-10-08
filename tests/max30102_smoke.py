@@ -1,11 +1,13 @@
 """MAX30102 的端到端自检：不接硬件，把一段 18 位红外读数当作 Master 输出回放进界面。
 
 查这几件事：
-  1. 烧录页选 MAX30102：Finger / Wrist / Other 换成 MAX30102 版固件，Master、Wheel 不变
+  1. 烧录页选 MAX30102：Finger / Wrist / Other 换成 MAX30102 版固件，Master、Wheel 不变；
+     改采样间隔、无线速率，烧录时写进固件
   2. 回放的读数超过 4095，界面自己认出这三路是 MAX30102（回放没有 @STATUS）
   3. 波形图把十几万的读数去直流画在 0–4095 中间；同一个脉搏的两路相关系数要高
   4. 在线检测不把十几万的正常读数当成饱和
   5. 录一小段：CSV 存原始值，session.json 记下传感器；重建录屏也能画
+回放的数据按 96 ms 一行（像是烧成了 96 ms），顺带检查按秒算的窗口跟着实际间隔走。
 
 需要有显示器。跑法：
 
@@ -34,9 +36,13 @@ from ppg_collector import app as app_module  # noqa: E402
 from ppg_collector.app import PPGCollectorApp  # noqa: E402
 from ppg_collector.protocol import DATA_COLUMNS  # noqa: E402
 from ppg_collector.rebuild import rebuild_session  # noqa: E402
+from ppg_collector.settings import AppSettings  # noqa: E402
+from ppg_collector.labels import MANEUVER  # noqa: E402
 from ppg_collector.sensors import MAX30102, PULSE, SENSORS  # noqa: E402
+from ppg_collector.timing import describe_interval  # noqa: E402
 
-RATE = 1000 / 48
+INTERVAL_MS = 96
+RATE = 1000 / INTERVAL_MS
 
 
 def write_source(path: Path) -> None:
@@ -45,14 +51,14 @@ def write_source(path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(DATA_COLUMNS)
-        for i in range(2400):
+        for i in range(1200):
             t = i / RATE
             beat = math.sin(2 * math.pi * 1.2 * t)
             finger = 90000 + 1500 * math.sin(t / 7) + 400 * beat + rng.normal(0, 15)
             wrist = 40000 - 600 * math.sin(t / 5) + 90 * beat + rng.normal(0, 8)
             other = 60000 + 200 * math.sin(2 * math.pi * 1.45 * t) + rng.normal(0, 10)
             imu = [int(1000 * math.sin(t + axis)) for axis in range(6)]
-            writer.writerow([i * 48, int(finger), int(wrist), int(other), *imu, *imu])
+            writer.writerow([i * INTERVAL_MS, int(finger), int(wrist), int(other), *imu, *imu])
 
 
 def check_firmware_selection(app: PPGCollectorApp) -> None:
@@ -69,10 +75,23 @@ def check_firmware_selection(app: PPGCollectorApp) -> None:
     assert "MAX30102" not in app.firmware_tree.set("master", "device")
     assert "GPIO21" in app.firmware_sensor_hint_var.get()
     assert app.settings.ppg_sensor == MAX30102
+    # 采样间隔、无线速率：烧录时写进固件，确认框里写明。
+    app.firmware_interval_var.set(describe_interval(32))
+    app.firmware_rate_var.set(app._rate_text(6))
+    app._on_firmware_timing_selected()
+    manager = app.firmware_manager
+    assert (manager.sample_interval_ms, manager.espnow_rate_mbps) == (32, 6)
+    assert "#define ESPNOW_RATE_MBPS 6" in manager.prepared_source("finger", "12:34:56:78:9A:BC")
+    assert "SAMPLE_INTERVAL_MS = 32;" in manager.prepared_source("master")
+    assert "30 ms" in app._timing_line("finger") and "6 Mbps" in app._timing_line("finger")
     # 切回去：恢复原样。
+    app.firmware_interval_var.set(describe_interval(48))
+    app.firmware_rate_var.set(app._rate_text(1))
+    app._on_firmware_timing_selected()
     app.firmware_sensor_var.set(SENSORS[PULSE].name)
     app._on_firmware_sensor_selected()
     assert app.firmware_manager.sketch_path("finger").parent.name == "02-finger-monitor"
+    assert (manager.sample_interval_ms, manager.espnow_rate_mbps) == (48, 1)
 
 
 def check_display(app: PPGCollectorApp, summary: dict) -> None:
@@ -101,6 +120,9 @@ def record(app: PPGCollectorApp, workspace: Path) -> None:
     app._update_device_selection_summary()
     app._start_recording()
     assert app.recorder.active
+    # 96 ms 一行：操作前后补半秒是 5 行，不是 48 ms 时的 10 行。
+    assert app._row_interval_ms() == INTERVAL_MS, app._row_interval_ms()
+    assert app.session_labels.tracks[MANEUVER].pad_rows == 5
 
 
 def finish(app: PPGCollectorApp, summary: dict) -> None:
@@ -112,6 +134,7 @@ def finish(app: PPGCollectorApp, summary: dict) -> None:
     assert all(int(r["finger"]) > 4095 for r in rows), "CSV 里存的不是原始值"
     meta = json.loads((csv_path.parent / "session.json").read_text(encoding="utf-8"))
     assert meta["ppg_sensors"] == {"finger": MAX30102, "wrist": MAX30102, "other": MAX30102}, meta
+    assert meta["sample_interval_ms"] == INTERVAL_MS, meta.get("sample_interval_ms")
     if shutil.which("ffmpeg") or Path("/opt/homebrew/bin/ffmpeg").is_file():
         result = rebuild_session(csv_path, workers=1)
         assert result.video_path.is_file() and result.video_path.stat().st_size > 1000
@@ -122,9 +145,11 @@ def finish(app: PPGCollectorApp, summary: dict) -> None:
 
 
 def main() -> None:
+    # 从默认设置起步，不受你自己在烧录页里选过什么影响；也不往真实设置里写。
+    app_module.load_settings = lambda *args, **kwargs: AppSettings()
+    app_module.save_settings = lambda *args, **kwargs: None
     root = tk.Tk()
     app = PPGCollectorApp(root)
-    app_module.save_settings = lambda *args, **kwargs: None      # 别动真实设置
     app_module.messagebox.askyesno = lambda *args, **kwargs: True
     workspace = Path(tempfile.mkdtemp(prefix="ppg_max30102_"))
     source = workspace / "replay.csv"
@@ -134,7 +159,7 @@ def main() -> None:
 
     steps = [
         (200, lambda: check_firmware_selection(app)),
-        (0, lambda: app._start_replay(str(source), speed=3.0)),
+        (0, lambda: app._start_replay(str(source), speed=6.0)),
         (3500, lambda: check_display(app, summary)),
         (0, lambda: record(app, workspace)),
         (1500, lambda: finish(app, summary)),

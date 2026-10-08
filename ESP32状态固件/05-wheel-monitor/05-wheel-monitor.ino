@@ -4,6 +4,40 @@
 
 uint8_t receiverMac[] = {0x44, 0x1D, 0x64, 0xD4, 0xF2, 0x30};
 
+
+// ---- 发送间隔、无线速率：在烧录页里选，烧录时自动改下面两行，格式别动 ----
+// 发送间隔比 Master 的采样间隔短一点（几块板各短几毫秒、互相错开）：Master 每次
+// 取值时都有新数据，又不多发——无线带宽紧，多发的包只会增加碰撞。
+#define SEND_INTERVAL_MS 44
+// ESP-NOW 的空中速率（Mbps）。1 是 ESP-NOW 的默认值，最稳、传得最远；2 / 6 / 12
+// 每个包占用的空中时间更短，但抗干扰差、传得近。
+#define ESPNOW_RATE_MBPS 1
+
+#if ESPNOW_RATE_MBPS == 2
+#define ESPNOW_PHYMODE WIFI_PHY_MODE_11B
+#define ESPNOW_PHY_RATE WIFI_PHY_RATE_2M_L
+#elif ESPNOW_RATE_MBPS == 6
+#define ESPNOW_PHYMODE WIFI_PHY_MODE_11G
+#define ESPNOW_PHY_RATE WIFI_PHY_RATE_6M
+#elif ESPNOW_RATE_MBPS == 12
+#define ESPNOW_PHYMODE WIFI_PHY_MODE_11G
+#define ESPNOW_PHY_RATE WIFI_PHY_RATE_12M
+#elif ESPNOW_RATE_MBPS != 1
+#error "ESPNOW_RATE_MBPS 只能是 1、2、6、12"
+#endif
+
+// 发给 Master 用多快的空中速率。1 Mbps 什么都不用设。
+void applyEspNowRate() {
+#if ESPNOW_RATE_MBPS != 1
+  esp_now_rate_config_t rate = {};
+  rate.phymode = ESPNOW_PHYMODE;
+  rate.rate = ESPNOW_PHY_RATE;
+  if (esp_now_set_peer_rate_config(receiverMac, &rate) != ESP_OK) {
+    Serial.println("Set ESP-NOW rate failed, using 1 Mbps");
+  }
+#endif
+}
+
 #define IMU_ADDR 0x23
 #define SDA_PIN 21
 #define SCL_PIN 22
@@ -83,13 +117,21 @@ void setup() {
     Serial.println("Add peer failed");
     return;
   }
+  applyEspNowRate();
   packet.magic = PACKET_MAGIC;
   packet.nodeId = NODE_WHEEL;
   Serial.println("Wheel monitor firmware ready");
 }
 
+uint32_t lastSendMs = 0;
+
 void loop() {
   uint32_t now = millis();
+  if (now - lastSendMs < SEND_INTERVAL_MS) {
+    delay(1);
+    return;
+  }
+  lastSendMs = now;
   packet.sequence++;
   packet.flags = 0;
   uint8_t accBuf[6];
@@ -111,5 +153,4 @@ void loop() {
   packet.batteryMv = readBatteryMv(now);
   // Always send so the master can distinguish ESP32 online from IMU failure.
   esp_now_send(receiverMac, (uint8_t *)&packet, sizeof(packet));
-  delay(27);
 }

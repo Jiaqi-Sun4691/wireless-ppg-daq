@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import time
 
+from .sensors import PPG_CHANNELS, PULSE, all_pinned, sensor_from_flags, sensor_from_values
 from .protocol import (
     DataSample,
     FLAG_BATTERY_VALID,
@@ -337,8 +338,10 @@ class HealthMonitor:
         if len(values) < 8:
             return None
 
-        ppg = [value[0] for value in values] if node_id in ("finger", "wrist", "other") else []
-        if ppg and (all(value <= 5 for value in ppg) or all(value >= 4090 for value in ppg)):
+        ppg = [value[0] for value in values] if node_id in PPG_CHANNELS else []
+        # 量程边界按传感器分：Pulse Sensor 贴 0 或顶在 3300 多（到不了 4095），
+        # MAX30102 是 18 位满量程。
+        if ppg and all_pinned(self.ppg_sensor(node_id, ppg), ppg):
             return (HealthLevel.ERROR, "PPG 达到量程边界")
 
         stale_components: list[str] = []
@@ -357,6 +360,13 @@ class HealthMonitor:
         if node_id == "wrist" and all(all(axis == 0 for axis in row[1:]) for row in values):
             return (HealthLevel.WARNING, "PPG 有数据，IMU 全零")
         return None
+
+    def ppg_sensor(self, node_id: str, recent: list[int] | None = None) -> str:
+        """这一路 PPG 用的是哪种传感器：先看 @STATUS 的 flags，再看读数。"""
+        found = sensor_from_flags(self.nodes[node_id].flags)
+        if found is None and recent:
+            found = sensor_from_values(recent)
+        return found or PULSE
 
     def _refresh_change_ages(self, now: float) -> None:
         for node_id, node in self.nodes.items():

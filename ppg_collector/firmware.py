@@ -11,6 +11,8 @@ from typing import Callable
 
 import serial
 
+from .sensors import MAX30102, PULSE, SENSORS
+
 
 DEFAULT_ARDUINO_CLI = Path(
     "/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources/arduino-cli"
@@ -97,13 +99,25 @@ class FirmwareTarget:
     display_name: str
     folder_name: str
     requires_master_mac: bool
+    # 接 PPG 的三块有 MAX30102 版固件；Master 和 Wheel 两种传感器共用一份。
+    max30102_folder: str | None = None
+
+    def folder_for(self, sensor: str) -> str:
+        if sensor == MAX30102 and self.max30102_folder:
+            return self.max30102_folder
+        return self.folder_name
+
+    def label_for(self, sensor: str) -> str:
+        if self.max30102_folder is None:
+            return self.display_name
+        return f"{self.display_name} · {SENSORS[sensor].name}"
 
 
 FIRMWARE_TARGETS = (
     FirmwareTarget("master", "Master ESP32", "01-master-monitor", False),
-    FirmwareTarget("finger", "Finger ESP32", "02-finger-monitor", True),
-    FirmwareTarget("wrist", "Wrist PPG + IMU ESP32", "03-wrist-monitor", True),
-    FirmwareTarget("other", "Other PPG ESP32", "04-other-monitor", True),
+    FirmwareTarget("finger", "Finger ESP32", "02-finger-monitor", True, "02-finger-max30102"),
+    FirmwareTarget("wrist", "Wrist PPG + IMU ESP32", "03-wrist-monitor", True, "03-wrist-max30102"),
+    FirmwareTarget("other", "Other PPG ESP32", "04-other-monitor", True, "04-other-max30102"),
     FirmwareTarget("wheel", "Wheel IMU ESP32", "05-wheel-monitor", True),
 )
 TARGET_BY_ID = {target.target_id: target for target in FIRMWARE_TARGETS}
@@ -232,11 +246,14 @@ class FirmwareManager:
         firmware_root: Path | None = None,
         cli_path: Path | None = None,
         fqbn: str = DEFAULT_FQBN,
+        ppg_sensor: str = PULSE,
     ) -> None:
         self.firmware_root = firmware_root or Path(__file__).resolve().parents[1] / "ESP32状态固件"
         self.cli_path = cli_path or find_arduino_cli()
         self.esptool_path = find_esptool()
         self.fqbn = fqbn
+        # 烧 Finger / Wrist / Other 时用哪一套固件，在烧录页里选。
+        self.ppg_sensor = ppg_sensor
 
     def environment_status(self) -> tuple[bool, str]:
         if self.cli_path is None or not self.cli_path.is_file():
@@ -338,9 +355,12 @@ class FirmwareManager:
         options = safe_options_from_details(completed.stdout)
         return options or known
 
+    def sketch_folder(self, target_id: str) -> str:
+        return TARGET_BY_ID[target_id].folder_for(self.ppg_sensor)
+
     def sketch_path(self, target_id: str) -> Path:
-        target = TARGET_BY_ID[target_id]
-        return self.firmware_root / target.folder_name / f"{target.folder_name}.ino"
+        folder = self.sketch_folder(target_id)
+        return self.firmware_root / folder / f"{folder}.ino"
 
     def prepared_source(self, target_id: str, master_mac: str | None = None) -> str:
         target = TARGET_BY_ID[target_id]
@@ -382,9 +402,10 @@ class FirmwareManager:
             )
         with tempfile.TemporaryDirectory(prefix=f"ppg_firmware_{target_id}_") as temporary:
             temporary_root = Path(temporary)
-            sketch_directory = temporary_root / target.folder_name
+            folder = self.sketch_folder(target_id)
+            sketch_directory = temporary_root / folder
             sketch_directory.mkdir()
-            sketch_file = sketch_directory / f"{target.folder_name}.ino"
+            sketch_file = sketch_directory / f"{folder}.ino"
             sketch_file.write_text(source, encoding="utf-8")
             build_path = temporary_root / "build"
             build_path.mkdir()
@@ -404,7 +425,8 @@ class FirmwareManager:
                 port,
                 str(sketch_directory),
             ]
-            emit(f"开始编译 {target.display_name}…")
+            name = target.label_for(self.ppg_sensor)
+            emit(f"开始编译 {name}（{folder}）…")
             process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
@@ -422,9 +444,9 @@ class FirmwareManager:
             exit_code = process.wait()
             if exit_code != 0:
                 raise FirmwareError(
-                    f"{target.display_name} 编译或烧录失败（代码 {exit_code}）"
+                    f"{name} 编译或烧录失败（代码 {exit_code}）"
                 )
-            emit(f"{target.display_name} 烧录成功。")
+            emit(f"{name} 烧录成功。")
 
         detected_mac: str | None = None
         if target_id == "master":

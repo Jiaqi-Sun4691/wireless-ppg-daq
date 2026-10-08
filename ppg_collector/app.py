@@ -38,10 +38,21 @@ import signal
 import subprocess
 
 from .library import SessionFile, scan_sessions, update_session_metadata
+from .sensors import (
+    ANALOG_FULL_SCALE,
+    MAX30102,
+    PPG_CHANNELS,
+    PULSE,
+    SENSORS,
+    comparable,
+    display_values,
+    sensor_from_flags,
+)
 from . import __version__
 from .plot import (
     PLOT_WINDOW,
     SIM_WINDOW_MS,
+    amplitude_label,
     build_ppg_figure,
     correlation,
     format_correlation,
@@ -343,7 +354,8 @@ class PPGCollectorApp:
         saved_firmware_board = self.settings.firmware_fqbn or AUTO_BOARD_SELECTION
         if saved_firmware_board == DEFAULT_FQBN:
             saved_firmware_board = AUTO_BOARD_SELECTION
-        self.firmware_manager = FirmwareManager(fqbn=DEFAULT_FQBN)
+        saved_sensor = self.settings.ppg_sensor if self.settings.ppg_sensor in SENSORS else PULSE
+        self.firmware_manager = FirmwareManager(fqbn=DEFAULT_FQBN, ppg_sensor=saved_sensor)
         self.firmware_events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.firmware_thread: threading.Thread | None = None
         self.firmware_busy = False
@@ -359,6 +371,9 @@ class PPGCollectorApp:
             key: deque(maxlen=self.ORIGINAL_PLOT_WINDOW)
             for key in ("finger", "wrist", "other")
         }
+        # 每一路 PPG 实际用的是哪种传感器：按从机报上来的为准（@STATUS 的 flags，
+        # 旧协议看读数），不按烧录页的选择——两者可能对不上，比如还没重烧。
+        self.ppg_sensors: dict[str, str] = {name: PULSE for name in PPG_CHANNELS}
 
         self.port_var = tk.StringVar(value=self.settings.preferred_port)
         self.baud_var = tk.StringVar(value=str(self.settings.baud_rate))
@@ -388,6 +403,8 @@ class PPGCollectorApp:
         self.firmware_fqbn_var = tk.StringVar(
             value=saved_firmware_board
         )
+        self.firmware_sensor_var = tk.StringVar(value=SENSORS[saved_sensor].name)
+        self.firmware_sensor_hint_var = tk.StringVar(value="")
         self.master_mac_var = tk.StringVar(value=self.settings.master_mac)
         self.mac_check_var = tk.StringVar(value="")
         self.firmware_environment_var = tk.StringVar(value="正在检查 Arduino 环境…")
@@ -1996,6 +2013,32 @@ class PPGCollectorApp:
         self.master_mac_var.trace_add("write", lambda *_: self._refresh_mac_check())
         self._refresh_mac_check()
 
+        tk.Label(
+            configuration,
+            text="PPG 传感器",
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            font=("Helvetica Neue", 10, "bold"),
+        ).grid(row=2, column=0, sticky="w", pady=(10, 0))
+        self.firmware_sensor_combo = ttk.Combobox(
+            configuration,
+            textvariable=self.firmware_sensor_var,
+            values=[SENSORS[key].name for key in (PULSE, MAX30102)],
+            state="readonly",
+            width=31,
+        )
+        self.firmware_sensor_combo.grid(row=2, column=1, sticky="ew", padx=(8, 18), pady=(10, 0))
+        self.firmware_sensor_combo.bind("<<ComboboxSelected>>", self._on_firmware_sensor_selected)
+        tk.Label(
+            configuration,
+            textvariable=self.firmware_sensor_hint_var,
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=("Helvetica Neue", 10),
+            anchor="w",
+        ).grid(row=2, column=2, columnspan=3, sticky="w", pady=(10, 0))
+        self._refresh_firmware_sensor_hint()
+
         columns = ("step", "device", "status")
         self.firmware_tree = ttk.Treeview(
             page,
@@ -2019,7 +2062,7 @@ class PPGCollectorApp:
                 "",
                 "end",
                 iid=target.target_id,
-                values=(index, target.display_name, "等待"),
+                values=(index, target.label_for(self.firmware_manager.ppg_sensor), "等待"),
             )
         # Pick any board directly instead of always following the 1→5 order.
         self.firmware_tree.bind("<<TreeviewSelect>>", self._on_firmware_row_selected)
@@ -2146,6 +2189,7 @@ class PPGCollectorApp:
             return
 
         target = FIRMWARE_TARGETS[self.firmware_step_index]
+        name = target.label_for(self.firmware_manager.ppg_sensor)
         if target.target_id == "master":
             instruction = (
                 "第 1 步：只连接 Master ESP32（其他板先不要接 USB）。"
@@ -2157,13 +2201,13 @@ class PPGCollectorApp:
             mac_text = self.master_mac_var.get().strip()
             if mac_text:
                 instruction = (
-                    f"第 {self.firmware_step_index + 1} 步：只连接 {target.display_name}（其他板先拔掉）。"
+                    f"第 {self.firmware_step_index + 1} 步：只连接 {name}（其他板先拔掉）。"
                     f"Master MAC = {mac_text}，烧录时自动写入。"
                     "　｜　也可以直接点上方任意一行，单独烧那一块。"
                 )
             else:
                 instruction = (
-                    f"只连接 {target.display_name}（其他板先拔掉）。"
+                    f"只连接 {name}（其他板先拔掉）。"
                     "但还没有 Master MAC —— 请先烧 Master，或在下方手动填入 MAC，否则从机不知道该发给谁。"
                 )
             action_text = f"注入 MAC 并烧录 {target.display_name}"
@@ -2189,6 +2233,43 @@ class PPGCollectorApp:
             self.firmware_tree.see(target.target_id)
         finally:
             self._firmware_row_sync = False
+
+    SENSOR_HINTS = {
+        PULSE: "Finger / Wrist / Other 烧模拟版：PPG 信号 → GPIO35。Master、Wheel 两种都一样。",
+        MAX30102: "Finger / Wrist / Other 烧 MAX30102 版：VIN → 3V3，SDA → GPIO21，SCL → GPIO22。"
+                  "Master、Wheel 两种都一样。",
+    }
+
+    def _refresh_firmware_sensor_hint(self) -> None:
+        self.firmware_sensor_hint_var.set(self.SENSOR_HINTS[self.firmware_manager.ppg_sensor])
+
+    def _on_firmware_sensor_selected(self, _event=None) -> None:
+        chosen = next(
+            (key for key, spec in SENSORS.items() if spec.name == self.firmware_sensor_var.get()),
+            PULSE,
+        )
+        if chosen == self.firmware_manager.ppg_sensor:
+            return
+        self.firmware_manager.ppg_sensor = chosen
+        self.settings.ppg_sensor = chosen
+        try:
+            save_settings(self.settings)
+        except OSError as exc:
+            self._append_firmware_log(f"传感器选择没有保存：{exc}")
+        # 接 PPG 的三块换了一套固件，之前按另一种烧好的不算数了。
+        for target in FIRMWARE_TARGETS:
+            self.firmware_tree.set(target.target_id, "device", target.label_for(chosen))
+            if target.max30102_folder and target.target_id in self.firmware_completed:
+                self.firmware_completed.discard(target.target_id)
+                self._set_firmware_tree_status(target.target_id, "等待")
+        self._refresh_firmware_sensor_hint()
+        folders = "、".join(
+            target.folder_for(chosen) for target in FIRMWARE_TARGETS if target.max30102_folder
+        )
+        self._append_firmware_log(
+            f"PPG 传感器改为 {SENSORS[chosen].name}。之后烧 Finger / Wrist / Other 用：{folders}。"
+        )
+        self._update_firmware_instruction()
 
     def _open_firmware_folder(self) -> None:
         """Open the editable firmware sources in Finder.
@@ -2290,6 +2371,7 @@ class PPGCollectorApp:
             self.firmware_port_refresh_button.configure(state=state)
             self.firmware_port_combo.configure(state=state)
             self.firmware_fqbn_combo.configure(state=state)
+            self.firmware_sensor_combo.configure(state=state)
             self.master_mac_entry.configure(state=state)
             return
 
@@ -2299,6 +2381,7 @@ class PPGCollectorApp:
         self.firmware_port_refresh_button.configure(state="normal")
         self.firmware_port_combo.configure(state="readonly")
         self.firmware_fqbn_combo.configure(state="normal")
+        self.firmware_sensor_combo.configure(state="readonly")
         self.master_mac_entry.configure(state="normal")
         if self.firmware_environment_ok and self.firmware_step_index < len(FIRMWARE_TARGETS):
             self.firmware_action_button.configure(state="normal")
@@ -2365,11 +2448,17 @@ class PPGCollectorApp:
             self._firmware_set_busy(False)
             return
 
+        sensor = self.firmware_manager.ppg_sensor
+        sensor_line = (
+            f"PPG 传感器：{SENSORS[sensor].name}（{SENSORS[sensor].wiring}）\n"
+            if target.max30102_folder else ""
+        )
         confirmed = messagebox.askokcancel(
             f"烧录 {target.display_name}",
             f"请确认现在只连接了 {target.display_name}。\n\n"
             f"串口：{port}\n"
             f"开发板：{board_selection}\n"
+            f"{sensor_line}"
             "稳定参数：115200 上传速度、DIO Flash 模式\n\n"
             "烧录期间请不要拔线或关闭程序。",
         )
@@ -2961,6 +3050,10 @@ class PPGCollectorApp:
             packet = parsed.payload
             assert isinstance(packet, StatusPacket)
             self.monitor.update_status(packet, now)
+            for name in PPG_CHANNELS:
+                found = sensor_from_flags(packet.nodes[name].flags)
+                if found is not None:
+                    self._set_ppg_sensor(name, found)
         else:
             text = str(parsed.payload)
             if text:
@@ -3032,6 +3125,14 @@ class PPGCollectorApp:
         self.sample_times.append(now)
         self.monitor.update_sample(sample, now)
         self._append_plot_sample(sample)
+        for name in PPG_CHANNELS:
+            # 旧协议没有 @STATUS 可看，就看读数：12 位 ADC 不可能超过 4095。
+            if (
+                self.ppg_sensors[name] != MAX30102
+                and getattr(sample, name) > ANALOG_FULL_SCALE
+                and self.monitor.nodes[name].flags is None
+            ):
+                self._set_ppg_sensor(name, MAX30102)
         if self.recorder.active:
             if sample.timestamp_ms != self.last_recorded_timestamp:
                 labels = ("", "")
@@ -3051,6 +3152,20 @@ class PPGCollectorApp:
                 self.plot_rows.append(None)
         else:
             self.plot_rows.append(None)
+
+    def _set_ppg_sensor(self, name: str, sensor: str) -> None:
+        if self.ppg_sensors[name] == sensor:
+            return
+        self.ppg_sensors[name] = sensor
+        self.ppg_axis.set_ylabel(amplitude_label(self.ppg_sensors.values()))
+        note = "，图上去直流显示，CSV 里存红外原始值" if sensor == MAX30102 else ""
+        self._log(f"{DEVICE_LABELS[name]} 用的是 {SENSORS[sensor].name}{note}。")
+        if self.recorder.active:
+            self.recorder.update_metadata(ppg_sensors=self._recorded_sensors())
+
+    def _recorded_sensors(self) -> dict[str, str]:
+        devices = self.active_recording_devices or tuple(PPG_CHANNELS)
+        return {name: self.ppg_sensors[name] for name in PPG_CHANNELS if name in devices}
 
     def _append_plot_sample(self, sample: DataSample) -> None:
         self.plot_timestamps.append(sample.timestamp_ms)
@@ -3144,9 +3259,13 @@ class PPGCollectorApp:
         )
         self._refresh_correlations()
         for key, line in self.plot_lines.items():
-            values = list(self.plot_data[key])
+            sensor = self.ppg_sensors[key]
+            values = display_values(sensor, list(self.plot_data[key]))
             if len(values) < self.ORIGINAL_PLOT_WINDOW:
-                values = [0] * (self.ORIGINAL_PLOT_WINDOW - len(values)) + values
+                # 原脚本开头补 0；MAX30102 去直流后中间才是"零"，补 0 会画出一道
+                # 竖线，留空。
+                fill = 0.0 if sensor == PULSE else np.nan
+                values = np.concatenate([np.full(self.ORIGINAL_PLOT_WINDOW - len(values), fill), values])
             line.set_ydata(values)
         self._refresh_label_shading()
         self.plot_canvas.draw_idle()
@@ -3583,6 +3702,11 @@ class PPGCollectorApp:
                     "steering_calibration": (
                         self.steering_calibration.to_dict() if self.steering_calibration else None
                     ),
+                    # 每一路 PPG 是哪种传感器：MAX30102 的列里是红外原始值，不是 ADC。
+                    "ppg_sensors": {
+                        name: self.ppg_sensors[name]
+                        for name in PPG_CHANNELS if name in selected_devices
+                    },
                     "driver": self.driver_var.get().strip(),
                     "other": self.other_person_var.get().strip(),
                     "note": self.session_note_var.get().strip(),
@@ -3669,6 +3793,12 @@ class PPGCollectorApp:
             file_lines.append(f"跳过重复时间戳：{self.duplicate_timestamps:,} 条")
         if labels is not None:
             file_lines.extend(self._save_session_labels(labels, result))
+        if result.row_count:
+            # 开始时 @STATUS 可能还没到，以停止时认出来的为准。
+            try:
+                self.recorder.update_metadata(ppg_sensors=self._recorded_sensors())
+            except OSError as exc:
+                self._log(f"传感器类型没写进 session.json：{exc}", error=True)
         if result.video_path and result.video_path.exists():
             file_lines.append(f"波形录像：{result.video_path}")
         elif self.recorder.video_error:
@@ -3799,9 +3929,10 @@ class PPGCollectorApp:
 
         timestamps = np.asarray(self.plot_timestamps, dtype=float)
         mask = timestamps >= timestamps[-1] - self.ORIGINAL_SIM_WINDOW_MS
-        finger = np.asarray(self.plot_data["finger"], dtype=float)[mask]
-        wrist = np.asarray(self.plot_data["wrist"], dtype=float)[mask]
-        other = np.asarray(self.plot_data["other"], dtype=float)[mask]
+        finger, wrist, other = (
+            comparable(self.ppg_sensors[key], np.asarray(self.plot_data[key], dtype=float)[mask])
+            for key in ("finger", "wrist", "other")
+        )
 
         corr_fw = self._format_correlation(self._correlation(finger, wrist))
         corr_fo = self._format_correlation(self._correlation(finger, other))

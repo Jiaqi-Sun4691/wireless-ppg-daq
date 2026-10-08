@@ -34,6 +34,9 @@ class AppSettings:
     )
     # 方向盘校准：装一次板子校一次，同一天的几趟采集共用。
     steering_calibration: dict | None = None
+    # 烧录页里选的 PPG 传感器（"pulse" / "max30102"），决定 Finger / Wrist / Other
+    # 烧哪一套固件。界面显示按从机实际报上来的为准，见 sensors.py。
+    ppg_sensor: str = "pulse"
 
 
 def settings_path() -> Path:

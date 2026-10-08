@@ -75,6 +75,9 @@ def csv_columns_for_devices(selected_devices: tuple[str, ...] | list[str]) -> tu
 FLAG_PPG_OK = 0x01
 FLAG_IMU_OK = 0x02
 FLAG_BATTERY_VALID = 0x04
+# 从机用的是 MAX30102（读数是 18 位红外原始值），没置就是模拟的 Pulse Sensor。
+# 见 sensors.py。
+FLAG_SENSOR_MAX30102 = 0x08
 UNKNOWN_AGE_MS = 0xFFFFFFFF
 
 

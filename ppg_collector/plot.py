@@ -5,21 +5,25 @@
 的视频——那种偏差最难发现。
 
 布局沿用原采集脚本 dual-imu-_timeadded_副本.py：400 点窗口、三路 PPG、
-Y 轴固定 0–4095、3 秒滑窗相关性。
+Y 轴固定 0–4095、3 秒滑窗相关性。用 MAX30102 的那几路读数是 18 位，画之前先
+去直流挪到图中间（sensors.display_values），Y 轴照样固定——重建录屏靠固定的
+坐标轴做 blitting。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 from matplotlib.figure import Figure
 from matplotlib.transforms import offset_copy
 
+from .sensors import MAX30102
+
 PLOT_WINDOW = 400            # 曲线上保留多少个采样点
 SIM_WINDOW_MS = 3000         # 相关性用多长的滑窗
-Y_LIMITS = (0, 4095)         # PPG 是 12 位 ADC
+Y_LIMITS = (0, 4095)         # Pulse Sensor 是 12 位 ADC；MAX30102 去直流后画在中间
 
 # 重建录屏时附带生成的帧号↔时间戳对照表。名字定义在这里，因为扫描历史采集
 # 的那边也要认得它——它同样是 .csv，不排除掉就会被当成又一次采集列出来。
@@ -101,6 +105,10 @@ def build_ppg_figure(figsize: tuple[float, float] = (10, 6), dpi: int = 100) -> 
 
     figure.subplots_adjust(left=0.09, right=0.98, bottom=0.10, top=0.90)
     return PlotParts(figure, axis, lines, time_text, status_text, corr_texts)
+
+
+def amplitude_label(sensors: Iterable[str]) -> str:
+    return "Amplitude (MAX30102: IR, DC removed)" if MAX30102 in set(sensors) else "Amplitude"
 
 
 def correlation(first: np.ndarray, second: np.ndarray) -> float:

@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -40,11 +41,13 @@ from .plot import (
     REBUILT_SUFFIX,
     PLOT_WINDOW,
     SIM_WINDOW_MS,
+    amplitude_label,
     build_ppg_figure,
     correlation,
     format_correlation,
 )
 from .recorder import configure_ffmpeg
+from .sensors import ANALOG_FULL_SCALE, MAX30102, PULSE, SENSORS, comparable, display_values
 
 FPS = 20
 # 分段少于这个帧数就不值得单起一个进程（启动 + 拼接的开销更大）。
@@ -135,6 +138,23 @@ def _encoder(ffmpeg_path: str, out_path: Path, title: str) -> subprocess.Popen:
     )
 
 
+def session_sensors(csv_path: Path, values: dict[str, np.ndarray]) -> dict[str, str]:
+    """每一路 PPG 是哪种传感器：先看 session.json，没有（旧采集）就看读数。"""
+    try:
+        meta = json.loads((csv_path.parent / "session.json").read_text(encoding="utf-8"))
+        recorded = meta.get("ppg_sensors") or {}
+    except (OSError, ValueError, AttributeError):
+        recorded = {}
+    found = {}
+    for key in CHANNEL_KEYS:
+        sensor = recorded.get(key)
+        if sensor not in SENSORS:
+            column = values[key]
+            sensor = MAX30102 if column.size and np.nanmax(column) > ANALOG_FULL_SCALE else PULSE
+        found[key] = sensor
+    return found
+
+
 def render_range(
     csv_path: Path,
     out_path: Path,
@@ -152,8 +172,10 @@ def render_range(
     是 matplotlib 画那几个文字对象，纯 CPU，分到几个核上近似线性加速。
     """
     timestamps, values, wall = load_session(csv_path)
+    sensors = session_sensors(csv_path, values)
     parts = build_ppg_figure(figsize=(WIDTH / DPI, HEIGHT / DPI), dpi=DPI)
     parts.status_text.set_text("Status: RECORDING")
+    parts.axis.set_ylabel(amplitude_label(sensors.values()))
     canvas = FigureCanvasAgg(parts.figure)
     dynamic = parts.dynamic_artists
     # 抓背景之前必须把动态部分藏起来，否则它们的初始值（"N/A"、
@@ -178,7 +200,9 @@ def render_range(
             start = max(0, end - PLOT_WINDOW)
 
             recent = timestamps[start:end] >= timestamps[end - 1] - SIM_WINDOW_MS
-            finger, wrist, other = (values[key][start:end][recent] for key in CHANNEL_KEYS)
+            finger, wrist, other = (
+                comparable(sensors[key], values[key][start:end][recent]) for key in CHANNEL_KEYS
+            )
             parts.corr_texts["fw"].set_text(
                 f"Finger ↔ Wrist: {format_correlation(correlation(finger, wrist))}")
             parts.corr_texts["fo"].set_text(
@@ -187,7 +211,7 @@ def render_range(
                 f"Wrist ↔ Other: {format_correlation(correlation(wrist, other))}")
 
             for key in CHANNEL_KEYS:
-                series = values[key][start:end]
+                series = display_values(sensors[key], values[key][start:end])
                 if series.size < PLOT_WINDOW:
                     # 开头窗口没填满：那段数据从没进过 CSV，留空而不是补 0。
                     series = np.concatenate(

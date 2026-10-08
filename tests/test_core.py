@@ -7,6 +7,21 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import json
+import re
+
+import numpy as np
+
+from ppg_collector.sensors import (
+    MAX30102,
+    PULSE,
+    all_pinned,
+    comparable,
+    display_values,
+    sensor_from_flags,
+    sensor_from_values,
+)
+from ppg_collector.protocol import FLAG_SENSOR_MAX30102
 from ppg_collector.firmware import (
     AUTO_BOARD_SELECTION,
     BOARD_PROFILES,
@@ -53,6 +68,7 @@ from ppg_collector.rebuild import (
     FPS as REBUILD_FPS,
     OUTPUT_CODEC_OPTIONS,
     load_session,
+    session_sensors,
 )
 from ppg_collector.recorder import SessionRecorder, safe_prefix
 from ppg_collector.settings import (
@@ -101,6 +117,40 @@ class FirmwareTests(unittest.TestCase):
             else:
                 self.assertIn("@MASTER_MAC,", source)
 
+    def test_max30102_selection_switches_only_the_ppg_boards(self) -> None:
+        manager = FirmwareManager(ppg_sensor=MAX30102)
+        folders = {t.target_id: manager.sketch_path(t.target_id).parent.name for t in FIRMWARE_TARGETS}
+        self.assertEqual(folders, {
+            "master": "01-master-monitor",
+            "finger": "02-finger-max30102",
+            "wrist": "03-wrist-max30102",
+            "other": "04-other-max30102",
+            "wheel": "05-wheel-monitor",
+        })
+        for target in FIRMWARE_TARGETS:
+            self.assertTrue(manager.sketch_path(target.target_id).is_file(), target.target_id)
+        manager.ppg_sensor = PULSE
+        self.assertEqual(manager.sketch_path("finger").parent.name, "02-finger-monitor")
+
+    def test_max30102_sketches_speak_the_masters_packet_format(self) -> None:
+        # Master 没改，所以 MAX30102 版发的包必须和模拟版一模一样，只多一个 flags 位。
+        manager = FirmwareManager(ppg_sensor=MAX30102)
+        analog = FirmwareManager(ppg_sensor=PULSE)
+        master = manager.sketch_path("master").read_text(encoding="utf-8")
+        for target_id, node, packet in (
+            ("finger", 0, "PPGPacketV2"), ("wrist", 1, "WristPacketV2"), ("other", 2, "PPGPacketV2"),
+        ):
+            source = manager.prepared_source(target_id, "12:34:56:78:9A:BC")
+            old = analog.sketch_path(target_id).read_text(encoding="utf-8")
+            self.assertIn("uint8_t receiverMac[] = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};", source)
+            self.assertIn(f"FLAG_SENSOR_MAX30102 = 0x{FLAG_SENSOR_MAX30102:02X};", source)
+            self.assertRegex(source, rf"static const uint8_t NODE_\w+ = {node};")
+            size = re.search(rf"sizeof\({packet}\) == (\d+)", source).group(1)
+            self.assertIn(f"sizeof({packet}) == {size}", master)
+            # 发送节奏和模拟版一样，几块板错开发、不互相撞。
+            rhythm = re.compile(r"delay\((\d+)\);\s*}\s*$|< (\d+)\) return;")
+            self.assertEqual(rhythm.findall(source), rhythm.findall(old), target_id)
+
     def test_wizard_target_order(self) -> None:
         self.assertEqual(
             [target.target_id for target in FIRMWARE_TARGETS],
@@ -129,6 +179,7 @@ class FirmwareTests(unittest.TestCase):
 
     def test_settings_default_to_automatic_board_detection(self) -> None:
         self.assertEqual(AppSettings().firmware_fqbn, AUTO_BOARD_SELECTION)
+        self.assertEqual(AppSettings().ppg_sensor, PULSE)
 
 
 class ProtocolTests(unittest.TestCase):
@@ -274,6 +325,34 @@ class MonitorTests(unittest.TestCase):
         monitor.update_sample(changed, monotonic_now=2.6)
         self.assertEqual(monitor.nodes["finger"].link_text, "数据更新中")
         self.assertEqual(monitor.nodes["finger"].change_age_ms, 0)
+
+    def _pinned(self, values: list[int], status: str | None = None) -> str:
+        monitor = HealthMonitor(flat_seconds=1.0)
+        sample = parse_serial_line(SAMPLE_LINE).payload
+        if status is not None:
+            monitor.update_status(parse_serial_line(status).payload, monotonic_now=0.9)
+        for index in range(25):
+            monitor.update_sample(replace(sample, finger=values[index % len(values)]),
+                                  monotonic_now=1.0 + index * 0.06)
+        monitor.refresh(monotonic_now=2.5)
+        return monitor.nodes["finger"].sensor_text
+
+    def test_pulse_sensor_pinned_at_top_plateau_counts_as_saturated(self) -> None:
+        # 运放到不了 4095，顶部平台在 3313～3394。按 ≥4090 判的话贴顶永远报不出来。
+        self.assertEqual(self._pinned([3340, 3341]), "PPG 达到量程边界")
+        self.assertEqual(self._pinned([0, 1]), "PPG 达到量程边界")
+
+    def test_max30102_readings_are_judged_on_their_own_scale(self) -> None:
+        # 18 位读数十几万是正常的，不能按 4095 的量程判成饱和；顶到满量程才算。
+        self.assertNotIn("量程", self._pinned([150000, 150420, 149800]))
+        self.assertEqual(self._pinned([262143, 262142]), "PPG 达到量程边界")
+
+    def test_sensor_type_comes_from_status_flags(self) -> None:
+        monitor = HealthMonitor()
+        line = "@STATUS,1000,12,18,16,22,9,7,5,6,4060,3920,3750,3640,10,11,12,13"
+        monitor.update_status(parse_serial_line(line).payload, monotonic_now=1.0)
+        self.assertEqual(monitor.ppg_sensor("finger"), MAX30102)
+        self.assertEqual(monitor.ppg_sensor("wrist"), PULSE)
 
     def test_wrist_ppg_and_imu_have_independent_update_timers(self) -> None:
         monitor = HealthMonitor(flat_seconds=1.0)
@@ -995,6 +1074,60 @@ class SteeringTests(unittest.TestCase):
             calibrate_labels(path, calibration)          # 再跑一次：列是替换，不是越加越多
             with path.open(encoding="utf-8", newline="") as handle:
                 self.assertEqual(len(next(csv.reader(handle))), len(header))
+
+
+class SensorTests(unittest.TestCase):
+    RATE = 1000 / 48
+
+    def pulse(self, seconds: float, dc: float, amplitude: float, drift: float = 0.0) -> np.ndarray:
+        t = np.arange(int(seconds * self.RATE)) / self.RATE
+        return dc + drift * t / seconds + amplitude * np.sin(2 * np.pi * 1.2 * t)
+
+    def test_flags_and_values_tell_the_sensor(self) -> None:
+        self.assertIsNone(sensor_from_flags(None))
+        self.assertEqual(sensor_from_flags(0x01), PULSE)
+        self.assertEqual(sensor_from_flags(0x01 | FLAG_SENSOR_MAX30102), MAX30102)
+        self.assertEqual(sensor_from_values([1800, 150000]), MAX30102)
+        self.assertIsNone(sensor_from_values([0, 4095]))
+
+    def test_rails_depend_on_the_sensor(self) -> None:
+        self.assertTrue(all_pinned(PULSE, [3340, 3390]))
+        self.assertFalse(all_pinned(PULSE, [1800, 3390]))
+        self.assertFalse(all_pinned(MAX30102, [150000, 151000]))
+        self.assertTrue(all_pinned(MAX30102, [262143] * 3))
+        # MAX30102 读到 0 是没接好，由固件清 PPG_OK 来报，不算饱和。
+        self.assertFalse(all_pinned(MAX30102, [0, 0]))
+
+    def test_max30102_is_drawn_dc_removed_in_the_middle_of_the_plot(self) -> None:
+        raw = self.pulse(19, dc=80000, amplitude=300, drift=3000)
+        shown = display_values(MAX30102, raw)
+        self.assertTrue(np.all((shown > 0) & (shown < 4095)))
+        self.assertAlmostEqual(float(np.median(shown)), 2048, delta=60)
+        self.assertAlmostEqual(float(np.percentile(shown, 95) - np.percentile(shown, 5)), 600, delta=90)
+        # Pulse Sensor 原样画。
+        analog = self.pulse(5, dc=1900, amplitude=400)
+        self.assertTrue(np.array_equal(display_values(PULSE, analog), analog))
+
+    def test_correlation_sees_the_pulse_not_the_drift(self) -> None:
+        # 两路同一个脉搏，但直流不同、各自往不同方向漂：去直流后才看得出是一个人。
+        finger = self.pulse(3, dc=90000, amplitude=400, drift=4000)
+        wrist = self.pulse(3, dc=40000, amplitude=80, drift=-1500)
+        raw = np.corrcoef(finger, wrist)[0, 1]
+        cleaned = np.corrcoef(comparable(MAX30102, finger), comparable(MAX30102, wrist))[0, 1]
+        self.assertLess(raw, 0)
+        self.assertGreater(cleaned, 0.9)
+
+    def test_rebuild_knows_the_sensor_of_each_channel(self) -> None:
+        values = {"finger": np.array([150000.0, 151000.0]), "wrist": np.array([1800.0, 2100.0]),
+                  "other": np.array([0.0, 0.0])}
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "x.csv"
+            # 旧采集没有 session.json：看读数。
+            self.assertEqual(session_sensors(csv_path, values),
+                             {"finger": MAX30102, "wrist": PULSE, "other": PULSE})
+            (Path(tmp) / "session.json").write_text(
+                json.dumps({"ppg_sensors": {"other": MAX30102}}), encoding="utf-8")
+            self.assertEqual(session_sensors(csv_path, values)["other"], MAX30102)
 
 
 class SettingsTests(unittest.TestCase):

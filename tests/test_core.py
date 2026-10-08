@@ -1014,6 +1014,16 @@ class SteeringTests(unittest.TestCase):
         self.assertLess(error, 1.0)
         self.assertEqual(wizard.warnings, [])
 
+    def test_drawn_wheel_turns_the_same_way_as_the_real_one(self) -> None:
+        from ppg_collector.wheel_gauge import rotate
+        # 往左打 90°：顶上的标记转到左边，3 点钟的辐条转到正上方。
+        x, y = rotate(0, 0, 1, 0, 90)
+        self.assertAlmostEqual(x, -1); self.assertAlmostEqual(y, 0)
+        x, y = rotate(0, 0, 1, 90, 90)
+        self.assertAlmostEqual(x, 0); self.assertAlmostEqual(y, -1)
+        # 往右打：标记到右边。
+        self.assertAlmostEqual(rotate(0, 0, 1, 0, -90)[0], 1)
+
     def test_wizard_follows_the_sample_interval(self) -> None:
         # 烧成 96 ms 一行：同样的动作行数只有一半，向导要按秒判断，照样走完。
         self.RATE = 1000 / 96

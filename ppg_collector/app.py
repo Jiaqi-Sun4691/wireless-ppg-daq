@@ -86,6 +86,7 @@ from .steering import (
 from .recorder import SessionRecorder, configure_ffmpeg
 from .serial_io import ReplayWorker, SerialEvent, SerialWorker, available_ports
 from .settings import AppSettings, load_settings, save_settings
+from .wheel_gauge import WheelGauge
 from .timing import (
     DEFAULT_INTERVAL_MS,
     INTERVAL_CHOICES_MS,
@@ -494,6 +495,8 @@ class PPGCollectorApp:
         self.steering_var = tk.StringVar(value="")
         self.calibration_wizard: CalibrationWizard | None = None
         self.calibration_window: tk.Toplevel | None = None
+        # 「方向盘实时」大窗口：看转角准不准用，平时不开。
+        self.wheel_window: tk.Toplevel | None = None
 
         self._configure_styles()
         self._build_ui()
@@ -811,21 +814,32 @@ class PPGCollectorApp:
             command=self._undo_label,
             state="disabled",
         )
-        self.label_undo_button.grid(row=0, column=3, sticky="e")
-        tk.Label(
+        self.label_undo_button.grid(row=0, column=4, sticky="e")
+        # 跟着方向盘一起转的小方向盘。点它（或旁边的读数）打开大窗口。
+        wheel_canvas = tk.Canvas(
+            footer, width=34, height=34, bg=COLORS["surface"], highlightthickness=0,
+            cursor="hand2",
+        )
+        wheel_canvas.grid(row=0, column=1, sticky="e", padx=(12, 6))
+        self.mini_wheel = WheelGauge(wheel_canvas, 34)
+        steering_label = tk.Label(
             footer,
             textvariable=self.steering_var,
             bg=COLORS["surface"],
             fg=COLORS["muted"],
             font=("Helvetica Neue", 11),
-        ).grid(row=0, column=1, sticky="e", padx=(12, 8))
+            cursor="hand2",
+        )
+        steering_label.grid(row=0, column=2, sticky="e", padx=(0, 8))
+        for widget in (wheel_canvas, steering_label):
+            widget.bind("<Button-1>", lambda _event: self._open_wheel_view())
         self.steering_button = ttk.Button(
             footer,
             text="校准方向盘",
             style="Secondary.TButton",
             command=self._open_steering_calibration,
         )
-        self.steering_button.grid(row=0, column=2, sticky="e", padx=(0, 8))
+        self.steering_button.grid(row=0, column=3, sticky="e", padx=(0, 8))
         self._rebuild_label_buttons()
         self._set_label_bar_enabled(False)
 
@@ -948,6 +962,96 @@ class PPGCollectorApp:
         reading = "—" if angle is None or not self.connected else self._degrees(angle)
         note = f"{when} 校准" + ("，板子动过请重校" if stale else "")
         self.steering_var.set(f"方向盘 {reading}（{note}）")
+
+    # ---- 方向盘实时显示 ----
+
+    def _current_steering_angle(self) -> float | None:
+        if self.steering_tracker is None or not self.connected:
+            return None
+        return self.steering_tracker.angle
+
+    def _refresh_wheels(self) -> None:
+        """跟着波形一起刷新（50 ms 一次），图上的方向盘才转得顺。"""
+        angle = self._current_steering_angle()
+        self.mini_wheel.set_angle(angle)
+        if self.wheel_window is None:
+            return
+        self.big_wheel.set_angle(angle)
+        calibration = self.steering_calibration
+        if calibration is None:
+            self.wheel_angle_var.set("未校准")
+            self.wheel_detail_var.set("先在采集页点「校准方向盘」，校准完这里就会跟着转。")
+        elif angle is None:
+            self.wheel_angle_var.set("—")
+            self.wheel_detail_var.set("没有连上，或者方向盘那块板没有数据。")
+        else:
+            self.wheel_angle_var.set(self._degrees(angle))
+            turns = abs(angle) / 360
+            if abs(angle) < 5:
+                self.wheel_detail_var.set("回正")
+            else:
+                side = "左" if angle > 0 else "右"
+                self.wheel_detail_var.set(f"往{side}打了 {abs(angle):.0f}°，约 {turns:.2f} 圈")
+        self._draw_lock_bar(angle)
+
+    def _draw_lock_bar(self, angle: float | None) -> None:
+        """左打满到右打满的刻度条：打了一圈多时，图上的方向盘看不出第几圈，看这个。"""
+        canvas = self.wheel_bar
+        calibration = self.steering_calibration
+        width, height = int(canvas["width"]), int(canvas["height"])
+        canvas.delete("all")
+        margin, y = 16, height / 2 - 4
+        canvas.create_line(margin, y, width - margin, y, width=6, fill="#DCE3EC", capstyle=tk.ROUND)
+        canvas.create_line(width / 2, y - 9, width / 2, y + 9, width=2, fill="#8A97A8")
+        if calibration is None:
+            return
+        left, right = calibration.left_lock_deg, calibration.right_lock_deg
+        canvas.create_text(margin, y + 18, text=f"左打满 {left:.0f}°", anchor="w",
+                           fill="#5B6B7F", font=("Helvetica Neue", 10))
+        canvas.create_text(width - margin, y + 18, text=f"右打满 {right:.0f}°", anchor="e",
+                           fill="#5B6B7F", font=("Helvetica Neue", 10))
+        canvas.create_text(width / 2, y + 18, text="0", fill="#5B6B7F", font=("Helvetica Neue", 10))
+        if angle is None:
+            return
+        half = width / 2 - margin
+        span = left if angle > 0 else right
+        offset = max(-1.0, min(1.0, angle / max(span, 1.0)))
+        x = width / 2 - offset * half                # 往左打，指针往左走
+        canvas.create_line(width / 2, y, x, y, width=6, fill="#E8590C", capstyle=tk.ROUND)
+        canvas.create_oval(x - 7, y - 7, x + 7, y + 7, fill="#E8590C", outline="")
+
+    def _open_wheel_view(self) -> None:
+        if self.wheel_window is not None:
+            self.wheel_window.lift()
+            return
+        window = tk.Toplevel(self.root)
+        window.title("方向盘实时")
+        window.configure(bg=COLORS["surface"], padx=24, pady=18)
+        window.resizable(False, False)
+        window.protocol("WM_DELETE_WINDOW", self._close_wheel_view)
+        self.wheel_window = window
+        canvas = tk.Canvas(window, width=220, height=220, bg=COLORS["surface"], highlightthickness=0)
+        canvas.pack()
+        self.big_wheel = WheelGauge(canvas, 220)
+        self.wheel_angle_var = tk.StringVar()
+        self.wheel_detail_var = tk.StringVar()
+        tk.Label(window, textvariable=self.wheel_angle_var, bg=COLORS["surface"], fg=COLORS["navy"],
+                 font=("Helvetica Neue", 30, "bold")).pack(pady=(8, 0))
+        tk.Label(window, textvariable=self.wheel_detail_var, bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Helvetica Neue", 12)).pack()
+        self.wheel_bar = tk.Canvas(window, width=300, height=48, bg=COLORS["surface"], highlightthickness=0)
+        self.wheel_bar.pack(pady=(10, 0))
+        tk.Label(
+            window,
+            text="车停着时最准。开起来以后，转弯的离心力、路面横坡会让读数\n偏几度到十几度；打一两百度的转弯不受影响。",
+            bg=COLORS["surface"], fg=COLORS["muted"], font=("Helvetica Neue", 10), justify="center",
+        ).pack(pady=(8, 0))
+        self._refresh_wheels()
+
+    def _close_wheel_view(self) -> None:
+        if self.wheel_window is not None:
+            self.wheel_window.destroy()
+            self.wheel_window = None
 
     def _open_steering_calibration(self) -> None:
         if self.recorder.active:
@@ -3408,6 +3512,7 @@ class PPGCollectorApp:
                 values = np.concatenate([np.full(self.ORIGINAL_PLOT_WINDOW - len(values), fill), values])
             line.set_ydata(values)
         self._refresh_label_shading()
+        self._refresh_wheels()
         self.plot_canvas.draw_idle()
 
         if self.recorder.video_active and now - self.last_video_frame_at >= 0.05:

@@ -2,7 +2,7 @@
 
 回放一段合成数据（方向盘那块板的重力读数按已知装法生成）：
   1. 左打满 → 回正 → 右打满 → 回正（回正时偏一点、晃一点）：校准向导应该自己一步步走完
-  2. 开车：直行 → 左转 → 直行 → 右转 → 直行
+  2. 开车：直行 → 左转 → 直行 → 右转 → 直行；界面上的小方向盘要跟着往左、往右转
 采集时像人一样晚按：看到方向盘打过去 1 秒后才点「左转」，回正 1 秒后才点结束。
 停止后点「校准标注」，左转应该被对齐回真实的起止。
 
@@ -91,7 +91,7 @@ def main() -> None:
     source = workspace / "replay.csv"
     drive_start, left_turn = write_source(source)
     failures: list[BaseException] = []
-    state = {"phase": "calibrating", "clicked_on": None, "clicked_off": None}
+    state = {"phase": "calibrating", "clicked_on": None, "clicked_off": None, "wheel": set()}
 
     def fail(exc: BaseException) -> None:
         failures.append(exc)
@@ -136,6 +136,7 @@ def main() -> None:
                     state["phase"] = "driving"
             elif state["phase"] == "driving":
                 angle = app.steering_tracker.angle or 0.0
+                check_wheel(angle)
                 label = app.session_labels.tracks["maneuver"].current
                 now = root.tk.call("clock", "milliseconds")
                 # 像人一样晚按：方向盘过了 100° 之后 1 秒才点开始，回正后 1 秒才点结束。
@@ -149,6 +150,7 @@ def main() -> None:
                     app.label_buttons["maneuver"]["左转"].invoke()
                     state["phase"] = "finishing"
             elif state["phase"] == "finishing":
+                check_wheel(app.steering_tracker.angle or 0.0)    # 后面还有一个右转
                 if app.worker is not None and app.worker.running:
                     root.after(200, watch)
                     return
@@ -158,6 +160,20 @@ def main() -> None:
             root.after(30, watch)
         except BaseException as exc:
             fail(exc)
+
+    def check_wheel(angle: float) -> None:
+        """界面上的方向盘：往左打时顶上的标记在左边，往右打时在右边。"""
+        if not 60 < abs(angle) < 120:
+            return
+        app._refresh_wheels()
+        x, _ = app.mini_wheel.mark_position()
+        side = "left" if angle > 0 else "right"
+        assert (x < app.mini_wheel.center) == (side == "left"), f"{angle:.0f}° 时标记在 x={x:.1f}"
+        if side not in state["wheel"] and side == "left":
+            app._open_wheel_view()
+            assert "往左打" in app.wheel_detail_var.get(), app.wheel_detail_var.get()
+            app._close_wheel_view()
+        state["wheel"].add(side)
 
     def check_result() -> None:
         app._stop_recording()
@@ -189,6 +205,7 @@ def main() -> None:
         assert report.is_file(), "没有写校准明细"
         meta = json.loads((csv_path.parent / "session.json").read_text("utf-8"))
         assert meta["label_calibration"]["aligned"] == 1, meta.get("label_calibration")
+        assert state["wheel"] == {"left", "right"}, f"小方向盘只看到转向 {state['wheel']}"
         state["summary"] = (f"左转起点前移 {-start_shift:.1f}s、终点前移 {-end_shift:.1f}s；"
                             f"右转被报为可能漏标：{'可能漏标' in shown[-1]}")
 

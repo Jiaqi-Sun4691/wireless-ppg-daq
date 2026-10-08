@@ -46,6 +46,9 @@ from ppg_collector.monitor import (
 )
 from ppg_collector.protocol import LineKind, csv_columns_for_devices, parse_serial_line
 from ppg_collector.labels import (
+    DEFAULT_MANEUVER_LABELS,
+    WAITING_LABEL,
+    maneuver_timeout,
     ENVIRONMENT,
     MANEUVER_PAD_S,
     LABELS_SUFFIX,
@@ -875,6 +878,17 @@ class LabelTests(unittest.TestCase):
         segment = labels.segments()[0]
         self.assertTrue(segment.timed_out)
         self.assertEqual(segment.last_row, 3)
+
+    def test_waiting_at_a_light_gets_a_longer_timeout(self) -> None:
+        # 一个红灯常常一两分钟，30 秒就收掉的话几乎每次都会被当成忘了点结束。
+        labels = SessionLabels()
+        labels.press(MANEUVER, WAITING_LABEL, 0.0)
+        self._feed(labels, range(1, 4))
+        self.assertEqual(labels.expire(MANEUVER_TIMEOUT_S + 60), [])
+        self.assertEqual(labels.expire(maneuver_timeout(WAITING_LABEL)), [WAITING_LABEL])
+        self.assertTrue(labels.segments()[0].timed_out)
+        self.assertEqual(maneuver_timeout("左转"), MANEUVER_TIMEOUT_S)
+        self.assertIn(WAITING_LABEL, DEFAULT_MANEUVER_LABELS)
 
     def test_undo_restores_the_previous_label_and_rewrites_the_csv(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

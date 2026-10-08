@@ -66,7 +66,9 @@ from .labels import (
     MANEUVER,
     MANEUVER_PAD_S,
     MANEUVER_TIMEOUT_S,
+    WAITING_LABEL,
     SessionLabels,
+    maneuver_timeout,
     labels_path_for,
     parse_label_list,
     rewrite_label_columns,
@@ -882,7 +884,7 @@ class PPGCollectorApp:
         if labels is not None:
             for label in labels.expire(now):
                 message = (
-                    f"「{label}」超过 {MANEUVER_TIMEOUT_S:.0f} 秒没点结束，已自动结束，"
+                    f"「{label}」超过 {self._format_limit(maneuver_timeout(label))}没点结束，已自动结束，"
                     "标注表里记为超时，事后请核对这一段。"
                 )
                 self._log(message, error=True)
@@ -2871,7 +2873,8 @@ class PPGCollectorApp:
         self.maneuver_labels_entry.grid(row=14, column=1, sticky="ew", padx=10, pady=5)
         tk.Label(
             page,
-            text=f"点一下开始、再点一下结束；超过 {MANEUVER_TIMEOUT_S:.0f} 秒自动结束",
+            text=(f"点一下开始、再点一下结束；超过 {MANEUVER_TIMEOUT_S:.0f} 秒自动结束"
+                  f"（{WAITING_LABEL} {self._format_limit(maneuver_timeout(WAITING_LABEL))}）"),
             bg=COLORS["surface"],
             fg=COLORS["muted"],
             font=("Helvetica Neue", 9),
@@ -3276,6 +3279,10 @@ class PPGCollectorApp:
             if value is not None:
                 found[node_id] = value
         return found
+
+    @staticmethod
+    def _format_limit(seconds: float) -> str:
+        return f"{seconds / 60:.0f} 分钟" if seconds >= 60 else f"{seconds:.0f} 秒"
 
     @staticmethod
     def _rate_text(mbps: int) -> str:

@@ -9,6 +9,7 @@
                点一下开始，再点同一个结束；点别的直接切换过去。持续多久由人
                决定，不预设秒数。只有超过 MANEUVER_TIMEOUT_S 还没结束才自动
                收掉——那几乎一定是忘了点结束，标成"超时"留待核对。
+               停车等待例外，放宽到 5 分钟（见 maneuver_timeout）。
 
 标签跟着数据行走：每写一行 CSV，就把这一刻两条轨道上的标签一起写进去，时间
 段也按行来切。所以 *_标注.csv 里的每一段和 CSV 里的行严丝合缝。时间基准是
@@ -37,13 +38,23 @@ GROUP_NAMES = {ENVIRONMENT: "环境", MANEUVER: "操作"}
 # IMU 基本分辨不出。
 # 同一时刻只能标一个，几种同时出现时的优先级见 README「实时标注」。
 DEFAULT_ENVIRONMENT_LABELS = ("颠簸", "多弯", "拥堵", "平直路")
+# 停车等待：等红灯、停车让行，车停着、人在等。
 # 手离开方向盘：手腕那路 PPG 这时最容易出运动伪影，标出来才能单独看这几段。
+WAITING_LABEL = "停车等待"
 DEFAULT_MANEUVER_LABELS = (
-    "左转", "右转", "掉头", "左变道", "右变道", "急刹", "急加速", "手离开方向盘",
+    "左转", "右转", "掉头", "左变道", "右变道", "急刹", "急加速", WAITING_LABEL, "手离开方向盘",
 )
 
 # 正常的转弯、变道、掉头都用不了这么久；超过了基本是忘了点结束。
 MANEUVER_TIMEOUT_S = 30.0
+# 停车等待停多久不由人定，一个红灯常常一两分钟，30 秒就收掉的话几乎每次都会
+# 被误判成超时。但也不能不收：车开走了副驾忘了点结束，总得在某个时候结束。
+LONG_MANEUVER_TIMEOUTS_S = {WAITING_LABEL: 300.0}
+
+
+def maneuver_timeout(label: str | None) -> float:
+    """这个操作多久没点结束就自动结束。"""
+    return LONG_MANEUVER_TIMEOUTS_S.get(label or "", MANEUVER_TIMEOUT_S)
 # 人按按钮总比真实动作慢一点，所以操作往前多标半秒、往后多标半秒，留点余地。
 # 只对操作生效：环境是一段接一段连着的，前后多标会侵占相邻那一段。
 MANEUVER_PAD_S = 0.5
@@ -205,10 +216,11 @@ class SessionLabels:
         self.needs_rewrite = True
         return description
 
-    def expire(self, now: float, limit: float = MANEUVER_TIMEOUT_S) -> list[str]:
+    def expire(self, now: float, limit: float | None = None) -> list[str]:
+        """超时的操作自动结束。不给 limit 就按各个标签自己的时限（停车等待更长）。"""
         expired = []
         for track in self.tracks.values():
-            label = track.expire(now, limit)
+            label = track.expire(now, limit if limit is not None else maneuver_timeout(track.current))
             if label is not None:
                 expired.append(label)
         return expired

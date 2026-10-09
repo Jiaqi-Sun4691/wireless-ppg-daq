@@ -1475,21 +1475,37 @@ class TimelineCanvasTests(unittest.TestCase):
         self.assertAlmostEqual(timeline.low + timeline.length, data.duration)
         self.assertEqual(states[-1], False)
 
-    def test_speed_knob(self) -> None:
-        from types import SimpleNamespace
-        from ppg_collector.tk_viewer import SpeedKnob
-        speeds = []
-        knob = SpeedKnob(self.root, speeds.append, bg="white")
-        self.addCleanup(knob.widget.destroy)
-        self.assertEqual(knob.value, 1.0)
-        knob._on_press(SimpleNamespace(y=100))
-        knob._on_drag(SimpleNamespace(y=100 - 2 * knob.DRAG_PX))  # 往上拖两档
-        self.assertEqual(knob.value, 4.0)
-        knob._on_wheel(SimpleNamespace(delta=-1))
-        self.assertEqual(speeds[-1], 2.0)
-        knob.set_index(99)
-        self.assertEqual(knob.value, 16.0)
+    def test_speed_slider_maps_half_to_ten_times(self) -> None:
+        from ppg_collector.tk_viewer import position_from_speed, speed_from_position
+        self.assertEqual(speed_from_position(0.0), 0.5)
+        self.assertEqual(speed_from_position(1.0), 10.0)
+        self.assertEqual(speed_from_position(position_from_speed(1.0)), 1.0)
+        self.assertEqual(speed_from_position(position_from_speed(2.0)), 2.0)
+        self.assertEqual(speed_from_position(5.0), 10.0)          # 超出范围就停在头上
 
+    def test_playback_keeps_the_waveform_steady(self) -> None:
+        """播放时纵轴不动、抽稀的分组不跟着滑：同一段数据每一帧画出来都一样。"""
+        import time
+        from ppg_collector.tk_viewer import minmax_aligned
+        timeline, data, _changes, _states = self._timeline()
+        timeline.set_window(0.0, 4.0)
+        limits = list(timeline.ylims)
+        timeline.play(8.0)
+        started = time.monotonic()
+        while time.monotonic() - started < 0.4:
+            self.root.update()
+        self.assertGreater(timeline.low, 0.5)
+        self.assertEqual(timeline.ylims, limits)               # 播放中没有重新缩放
+        timeline.pause()
+        # 分组按采样点的绝对位置：窗口起点挪了几个点，重叠的那部分一模一样。
+        x, y = data.seconds, data.columns["finger"]
+        a = dict(zip(*minmax_aligned(x, y, 100, 300, 4)))
+        b = dict(zip(*minmax_aligned(x, y, 103, 303, 4)))
+        overlap = [t for t in a if t in b]
+        self.assertGreater(len(overlap), 90)
+        self.assertTrue(all(a[t] == b[t] for t in overlap))
+        raw_x, raw_y = minmax_aligned(x, y, 10, 20, 1)
+        self.assertEqual(raw_x.size, 10)
 
 class SettingsTests(unittest.TestCase):
     def test_round_trip(self) -> None:

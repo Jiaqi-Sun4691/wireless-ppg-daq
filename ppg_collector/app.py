@@ -87,7 +87,7 @@ from .steering import (
 from .recorder import SessionRecorder, configure_ffmpeg
 from .serial_io import ReplayWorker, SerialEvent, SerialWorker, available_ports
 from .settings import AppSettings, load_settings, save_settings
-from .tk_viewer import SpeedKnob, TimelineCanvas
+from .tk_viewer import TimelineCanvas, position_from_speed, speed_from_position
 from .viewer import (
     MAGNITUDE,
     MIN_WINDOW_S,
@@ -1924,7 +1924,7 @@ class PPGCollectorApp:
                  "Shift + 滚轮 / 触控板左右滑：平移\n"
                  "按住波形左右拖：平移\n"
                  "总览条：点一下跳过去，按住拖\n"
-                 "速度旋钮：按住上下拖或滚轮，双击回到 1×",
+                 "速度滑块：0.5×～10×，双击回到 1×",
             bg=COLORS["surface"], fg=COLORS["muted"], font=("Helvetica Neue", 10),
             wraplength=190, justify="left",
         ).pack(anchor="w", pady=(12, 0))
@@ -1963,19 +1963,23 @@ class PPGCollectorApp:
             scale.bind("<ButtonPress-1>", lambda _event: self.viewer_timeline.begin_drag(), add="+")
             scale.bind("<ButtonRelease-1>", lambda _event: self.viewer_timeline.end_drag(), add="+")
 
-        # 右下角：播放 / 暂停，速度旋钮。
+        # 右下角：播放 / 暂停，速度滑块 0.5×～10×（对数刻度，双击回到 1×）。
         player = tk.Frame(nav, bg=COLORS["surface"])
         player.grid(row=0, column=3, rowspan=2, sticky="e", padx=(16, 0))
         self.viewer_play_button = ttk.Button(player, text="▶ 播放", style="Primary.TButton", width=7,
                                              command=self._toggle_viewer_play)
         self.viewer_play_button.grid(row=0, column=0, rowspan=2, padx=(0, 10))
-        self.viewer_knob = SpeedKnob(player, on_change=self._on_viewer_speed, bg=COLORS["surface"])
-        self.viewer_knob.widget.grid(row=0, column=1, rowspan=2)
-        tk.Label(player, text="速度", bg=COLORS["surface"], fg=COLORS["muted"],
-                 font=("Helvetica Neue", 10)).grid(row=0, column=2, sticky="sw", padx=(6, 0))
-        self.viewer_speed_var = tk.StringVar(value="1×")
+        tk.Label(player, text="速度", bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Helvetica Neue", 11, "bold")).grid(row=0, column=1, sticky="w")
+        self.viewer_speed = 1.0
+        self.viewer_speed_var = tk.StringVar(value="1.0×")   # 要在滑块之前建：设初值会回调
+        self.viewer_speed_scale = ttk.Scale(player, from_=0, to=1, orient="horizontal", length=150,
+                                            command=self._on_viewer_speed_scale)
+        self.viewer_speed_scale.set(position_from_speed(1.0))
+        self.viewer_speed_scale.grid(row=1, column=1, columnspan=2, sticky="w")
+        self.viewer_speed_scale.bind("<Double-Button-1>", lambda _event: self._set_viewer_speed(1.0))
         tk.Label(player, textvariable=self.viewer_speed_var, bg=COLORS["surface"], fg=COLORS["text"],
-                 font=("Menlo", 12, "bold"), width=5, anchor="w").grid(row=1, column=2, sticky="nw", padx=(6, 0))
+                 font=("Menlo", 12, "bold"), width=5, anchor="e").grid(row=0, column=2, sticky="e")
 
         self.viewer_data: SessionData | None = None
         self.viewer_paths: list[Path] = []
@@ -2151,14 +2155,20 @@ class PPGCollectorApp:
         if timeline.playing:
             timeline.pause()
         else:
-            timeline.play(self.viewer_knob.value)
+            timeline.play(self.viewer_speed)
 
     def _on_viewer_play_state(self, playing: bool) -> None:
         self.viewer_play_button.configure(text="⏸ 暂停" if playing else "▶ 播放")
 
-    def _on_viewer_speed(self, speed: float) -> None:
-        self.viewer_speed_var.set(f"{speed:g}×")
-        self.viewer_timeline.speed = speed               # 正在播就马上按新速度走
+    def _on_viewer_speed_scale(self, value: str) -> None:
+        self.viewer_speed = speed_from_position(float(value))
+        self.viewer_speed_var.set(f"{self.viewer_speed:.1f}×")
+        self.viewer_timeline.speed = self.viewer_speed   # 正在播就马上按新速度走
+
+    def _set_viewer_speed(self, speed: float) -> str:
+        self.viewer_speed_scale.set(position_from_speed(speed))
+        self._on_viewer_speed_scale(str(position_from_speed(speed)))
+        return "break"                                   # 双击别再让滑块跳到点的位置
 
     def _export_viewer(self) -> None:
         """把现在看的这一段存成图片（PNG / PDF / SVG），用 matplotlib 画，放进汇报和论文。"""

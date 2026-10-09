@@ -9,7 +9,8 @@
 所有子图共用同一个时间窗口 (low, length)，左右边界在屏幕上是同一列像素，竖着的
 时间刻度线一直贯穿所有子图——严格时间对齐。
 
-播放：窗口按真实时间往前走（1× 就是 1 秒走 1 秒），速度用 SpeedKnob 旋钮调。
+播放：窗口按真实时间往前走（1× 就是 1 秒走 1 秒），速度 0.5×～10×。播放和拖动
+时纵轴不动，停下来再按窗口定——一边播一边缩放，波形会忽高忽低，看着像在变。
 """
 
 from __future__ import annotations
@@ -45,6 +46,39 @@ MUTED = "#7B8794"
 SHADE = "#ECE9F7"            # 操作时间段的浅紫（Tk 画布不支持半透明，用实色铺在最底下）
 DOT_MIN_SPACING_PX = 4       # 相邻采样点隔这么多像素以上，每个采样点画一个小圆点
 DOT_RADIUS = 1.8
+SPEED_MIN, SPEED_MAX = 0.5, 10.0
+
+
+def speed_from_position(position: float) -> float:
+    """速度滑块 0～1 → 0.5×～10×，对数刻度（1× 附近调得细），保留一位小数。"""
+    return round(SPEED_MIN * (SPEED_MAX / SPEED_MIN) ** float(np.clip(position, 0.0, 1.0)), 1)
+
+
+def position_from_speed(speed: float) -> float:
+    return float(np.log(np.clip(speed, SPEED_MIN, SPEED_MAX) / SPEED_MIN) / np.log(SPEED_MAX / SPEED_MIN))
+
+
+def minmax_aligned(
+    x: np.ndarray, y: np.ndarray, first: int, last: int, bucket: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """[first, last) 这段按每 bucket 个采样点留一对最小、最大值。
+
+    分组按采样点的绝对序号对齐（第 0～b-1 个一组、第 b～2b-1 个一组……），不按
+    窗口的起点分：窗口往后滑一点，同一段数据留下来的点还是那几个，播放时波形不会
+    一闪一闪地变。bucket ≤ 1 时就是原始的每一个点。
+    """
+    if bucket <= 1:
+        return x[first:last], y[first:last]
+    start = (first // bucket) * bucket
+    end = min(x.size, -(-last // bucket) * bucket)
+    usable = start + ((end - start) // bucket) * bucket
+    xs, ys = x[start:usable].reshape(-1, bucket), y[start:usable].reshape(-1, bucket)
+    rows = np.arange(xs.shape[0])
+    low, high = ys.argmin(axis=1), ys.argmax(axis=1)
+    one, two = np.minimum(low, high), np.maximum(low, high)
+    out_x = np.column_stack([xs[rows, one], xs[rows, two]]).ravel()
+    out_y = np.column_stack([ys[rows, one], ys[rows, two]]).ravel()
+    return np.concatenate([out_x, x[usable:end]]), np.concatenate([out_y, y[usable:end]])
 
 
 def nice_ticks(low: float, high: float, count: int = 5) -> list[float]:
@@ -94,7 +128,6 @@ class TimelineCanvas:
     OVERVIEW_GAP = 6
 
     PLAY_FRAME_MS = 1                # 屏幕刷新完就走下一帧：能多快就多快，按真实时间推进
-    PLAY_RESCALE_S = 1.0             # 播放中纵轴每隔这么久按当前窗口重新定一次
 
     def __init__(
         self,
@@ -114,7 +147,6 @@ class TimelineCanvas:
         self.speed = 1.0
         self._play_job: str | None = None
         self._last_tick = 0.0
-        self._last_rescale = 0.0
         self.data: SessionData | None = None
         self.panels: list[Panel] = []
         self.show_labels = True
@@ -175,6 +207,10 @@ class TimelineCanvas:
         self.data, self.panels = data, panels
         self.show_labels, self.autoscale = show_labels, autoscale
         self.show_samples = show_samples
+        if data is not None and data.seconds.size > 2:
+            self.interval_s = float(np.median(np.diff(data.seconds[:2000])))
+        else:
+            self.interval_s = 0.048
         if window is not None:
             self.low, self.length = window
         else:
@@ -227,7 +263,7 @@ class TimelineCanvas:
             return
         if self.low + self.length >= self.duration - 1e-6:
             self.set_window(0.0, self.length)            # 已经到头：从头放
-        self._last_tick = self._last_rescale = time.monotonic()
+        self._last_tick = time.monotonic()
         self._schedule_tick()
         if self.on_play is not None:
             self.on_play(True)
@@ -266,10 +302,7 @@ class TimelineCanvas:
         self._last_tick = now
         end = self.duration - self.length
         self.low = min(self.low + step, end)
-        rescale = self.autoscale and now - self._last_rescale >= self.PLAY_RESCALE_S
-        if rescale:
-            self._last_rescale = now
-        self._render(rescale=rescale)
+        self._render(rescale=False)                       # 播放中纵轴不动，暂停再定
         if self.low >= end - 1e-9:
             self._play_job = None
             if self.on_play is not None:
@@ -416,6 +449,9 @@ class TimelineCanvas:
 
         # 子图：波形和操作阴影。
         width = int(self.x1 - self.x0)
+        # 每一列像素一对最大、最小值：采样点比像素少时一个不落（bucket = 1）。
+        # bucket 只看窗口长度和画面宽度，播放、拖动时不变，分组也就不会跟着滑。
+        bucket = max(1, math.ceil(self.length / self.interval_s / max(width, 1)))
         maneuvers = [
             (start, end) for start, end, _ in data.labels.get(MANEUVER, [])
             if self.show_labels and end > low and start < high
@@ -426,9 +462,7 @@ class TimelineCanvas:
             span = (yhi - ylo) or 1.0
             for j, (item, (column, _name, color)) in enumerate(zip(self.line_items[i], panel.series)):
                 values = data.series(column)
-                # 每一列像素一对最大、最小值：采样点比像素少时一个不落，比像素多时
-                # 同一列里的点屏幕上本来就分不开，留下最大最小值，峰一个都不丢。
-                xs, ys = decimate(seconds[first:last], values[first:last], 2 * width)
+                xs, ys = minmax_aligned(seconds, values, first, last, bucket)
                 if xs.size < 2:
                     canvas.coords(item, 0, 0, 0, 0)
                     continue
@@ -611,68 +645,3 @@ class TimelineCanvas:
         if self.data is not None:
             self._build()
 
-
-class SpeedKnob:
-    """播放速度旋钮：按住往上拖（或滚轮）转快，往下转慢，双击回到 1×。"""
-
-    SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
-    DRAG_PX = 14                     # 拖这么多像素换一档
-
-    def __init__(self, master: tk.Misc, on_change: Callable[[float], None], bg: str, size: int = 46) -> None:
-        self.canvas = tk.Canvas(master, width=size, height=size, bg=bg, highlightthickness=0, cursor="hand2")
-        self.on_change = on_change
-        self.size = size
-        self.index = self.SPEEDS.index(1.0)
-        self._drag: tuple[int, int] | None = None
-        c, r = size / 2, size / 2 - 3
-        self.canvas.create_oval(c - r, c - r, c + r, c + r, fill="#F3F5F8", outline=FRAME, width=1.5)
-        for i in range(len(self.SPEEDS)):                 # 每一档一个小点
-            x, y = self._point(i, r + 0.5)
-            self.canvas.create_oval(x - 1.2, y - 1.2, x + 1.2, y + 1.2, fill=FRAME, outline="")
-        self.pointer = self.canvas.create_line(c, c, c, c, fill=WINDOW_COLOR, width=3, capstyle=tk.ROUND)
-        self.canvas.create_oval(c - 3, c - 3, c + 3, c + 3, fill=TEXT, outline="")
-        self.canvas.bind("<ButtonPress-1>", self._on_press)
-        self.canvas.bind("<B1-Motion>", self._on_drag)
-        self.canvas.bind("<ButtonRelease-1>", lambda _event: setattr(self, "_drag", None))
-        self.canvas.bind("<MouseWheel>", self._on_wheel)
-        self.canvas.bind("<Double-Button-1>", lambda _event: self.set_index(self.SPEEDS.index(1.0)))
-        self._draw()
-
-    @property
-    def widget(self) -> tk.Canvas:
-        return self.canvas
-
-    @property
-    def value(self) -> float:
-        return self.SPEEDS[self.index]
-
-    def _point(self, index: int, radius: float) -> tuple[float, float]:
-        """第 index 档的方向：从左下（-135°）顺时针转到右下（+135°）。"""
-        angle = math.radians(-135 + 270 * index / (len(self.SPEEDS) - 1))
-        c = self.size / 2
-        return c + radius * math.sin(angle), c - radius * math.cos(angle)
-
-    def _draw(self) -> None:
-        c = self.size / 2
-        x, y = self._point(self.index, self.size / 2 - 9)
-        self.canvas.coords(self.pointer, c, c, x, y)
-
-    def set_index(self, index: int) -> None:
-        index = int(np.clip(index, 0, len(self.SPEEDS) - 1))
-        if index == self.index:
-            return
-        self.index = index
-        self._draw()
-        self.on_change(self.value)
-
-    def _on_press(self, event) -> None:
-        self._drag = (event.y, self.index)
-
-    def _on_drag(self, event) -> None:
-        if self._drag is not None:
-            y0, index0 = self._drag
-            self.set_index(index0 + round((y0 - event.y) / self.DRAG_PX))   # 往上拖转快
-
-    def _on_wheel(self, event) -> None:
-        if event.delta:
-            self.set_index(self.index + (1 if event.delta > 0 else -1))

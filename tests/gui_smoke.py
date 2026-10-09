@@ -279,9 +279,9 @@ def check_viewer(app: PPGCollectorApp, summary: dict) -> None:
     assert timeline.window == (3.0, 5.0), timeline.window
     assert app.viewer_time_var.get().startswith("0:03 – 0:08"), app.viewer_time_var.get()
     assert app.viewer_length_var.get() == "5.0 秒", app.viewer_length_var.get()
-    # 播放 / 暂停按钮、速度旋钮。
-    app.viewer_knob.set_index(app.viewer_knob.SPEEDS.index(2.0))
-    assert app.viewer_speed_var.get() == "2×"
+    # 播放 / 暂停按钮、速度滑块。
+    app._set_viewer_speed(2.0)
+    assert app.viewer_speed_var.get() == "2.0×" and timeline.speed == 2.0, app.viewer_speed_var.get()
     app._toggle_viewer_play()
     assert timeline.playing and "暂停" in str(app.viewer_play_button.cget("text"))
     app._toggle_viewer_play()

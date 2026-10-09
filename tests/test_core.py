@@ -1274,7 +1274,6 @@ class ViewerTests(unittest.TestCase):
     """数据查看页：读一次采集、按勾选画子图、放大后换回原始分辨率。"""
 
     def _session(self, directory: Path) -> Path:
-        from ppg_collector.viewer import load_session_data  # noqa: F401  (确认能导入)
         sample = parse_serial_line(SAMPLE_LINE).payload
         recorder = SessionRecorder()
         recorder.start(directory, "viewer", False)
@@ -1328,55 +1327,149 @@ class ViewerTests(unittest.TestCase):
                          ["Finger PPG", "Wrist acc x", "Wrist acc y", "Wrist acc z", "Wheel gyro z"])
         # 分开画颜色不变：x 蓝 y 橙 z 绿，分开了也认得出是哪个轴。
         self.assertEqual([p.series[0][2] for p in split[1:4]], ["#1f77b4", "#ff7f0e", "#2ca02c"])
+        # mag：三轴合成量，勾上才画。
+        with_mag = build_panels(data, {"wrist_acc": {"mag"}, "wheel_gyro": {"x", "mag"}}, split_axes=True)
+        self.assertEqual([p.title for p in with_mag], ["Wrist acc mag", "Wheel gyro x", "Wheel gyro mag"])
+        magnitude = data.series(with_mag[0].series[0][0])
+        expected = np.sqrt(sum(data.columns[c] ** 2 for c in ("wrist_ax", "wrist_ay", "wrist_az")))
+        self.assertTrue(np.allclose(magnitude, expected))
+        together = build_panels(data, {"wheel_gyro": {"x", "y", "z", "mag"}}, split_axes=False)
+        self.assertEqual([name for _c, name, _col in together[0].series], ["x", "y", "z", "mag"])
 
-    def test_every_subplot_stays_time_aligned(self) -> None:
-        from types import SimpleNamespace
+    def test_saved_picture_is_time_aligned(self) -> None:
         from matplotlib.figure import Figure
         from ppg_collector.viewer import SubplotView, build_panels, load_session_data
         with tempfile.TemporaryDirectory() as temporary:
             data = load_session_data(self._session(Path(temporary)))
         selection = {"finger": {""}, "wrist_acc": {"x", "y", "z"}, "wheel_gyro": {"z"}}
-        seen = []
         view = SubplotView(Figure(), data, build_panels(data, selection, True), show_labels=True,
-                           on_change=lambda low, high: seen.append((low, high)))
+                           window=(2.0, 5.0))
         self.assertEqual(len(view.axes), 6)                  # 标注 + 5 个子图
-
-        def aligned() -> tuple[float, float]:
-            limits = {axis.get_xlim() for axis in view.axes}
-            self.assertEqual(len(limits), 1, limits)         # 所有子图同一个时间范围
-            low, high = limits.pop()
-            patch = view._window_patch                       # 总览条上的框框住同一段
-            self.assertAlmostEqual(patch.get_x() + patch.get_width() / 2, (low + high) / 2)
-            self.assertGreaterEqual(patch.get_width(), high - low - 1e-9)
-            return low, high
-
-        # 这次只有 19 秒，默认的 1 分钟窗口就是整段。
-        self.assertAlmostEqual(aligned()[1], data.duration)
-        view.set_window(2.0, 5.0)
-        self.assertEqual(aligned(), (2.0, 7.0))
-        view.zoom(2.0, center=4.5)                           # 拉长到 10 秒，左边顶到 0
-        self.assertEqual(aligned(), (0.0, 10.0))
-        view.pan(10.0)                                       # 往后拖过头：停在结尾
-        self.assertAlmostEqual(aligned()[1], data.duration)
-        view.axes[3].set_xlim(5.0, 8.0)                      # 工具栏在任意一个子图上放大
-        self.assertEqual(aligned(), (5.0, 8.0))
-        # 点总览条：跳到那一刻，窗口长度不变。
-        view._on_press(SimpleNamespace(inaxes=view.overview, xdata=12.0, button=1, x=0.0))
-        view._on_release(None)
-        low, high = aligned()
-        self.assertAlmostEqual((low + high) / 2, 12.0)
-        # 按住波形往左拖半个子图宽：时间往后走半个窗口。
-        axis = view.axes[2]
-        view._on_press(SimpleNamespace(inaxes=axis, xdata=low, button=1, x=100.0))
-        view._on_motion(SimpleNamespace(inaxes=axis, xdata=low, x=100.0 - axis.bbox.width / 2))
-        view._on_release(None)
-        self.assertAlmostEqual(aligned()[0], low + (high - low) / 2, places=3)
-        # 短窗口画的是原始的每一个点。
-        view.set_window(1.0, 2.0)
+        self.assertEqual({axis.get_xlim() for axis in view.axes}, {(2.0, 7.0)})
+        view.axes[3].set_xlim(5.0, 8.0)                      # 改任何一个，其余跟着
+        self.assertEqual({axis.get_xlim() for axis in view.axes}, {(5.0, 8.0)})
         x, _ = view.lines[0][0].get_data()
-        self.assertLess(x.size, 50)
-        self.assertEqual(seen[-1], (1.0, 3.0))               # 进度条收到了
+        self.assertLess(x.size, 80)                          # 短窗口画的是原始点
         self.assertEqual(len(SubplotView(Figure(), data, [], show_labels=False).axes), 0)
+
+    def test_time_ticks_and_labels(self) -> None:
+        from ppg_collector.tk_viewer import format_time, format_value, nice_ticks
+        self.assertEqual(nice_ticks(0, 60, 6), [0, 10, 20, 30, 40, 50, 60])
+        self.assertEqual(nice_ticks(12.3, 13.1, 4), [12.4, 12.6, 12.8, 13.0])
+        self.assertEqual(format_time(125, 10), "2:05")
+        self.assertEqual(format_time(65.25, 0.5), "1:05.2")
+        self.assertEqual(format_time(3725, 60), "1:02:05")
+        self.assertEqual(format_value(1500, 500), "1500")
+        self.assertEqual(format_value(0.25, 0.05), "0.25")
+
+
+class TimelineCanvasTests(unittest.TestCase):
+    """数据查看页的 Tk 画布：所有子图同一列像素对齐；拖、缩放、播放。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import tkinter as tk
+        try:
+            cls.root = tk.Tk()
+        except tk.TclError as exc:                           # 没有显示器
+            raise unittest.SkipTest(f"没有图形界面：{exc}")
+        cls.root.withdraw()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.root.destroy()
+
+    def _timeline(self):
+        from ppg_collector.tk_viewer import TimelineCanvas
+        from ppg_collector.viewer import build_panels, load_session_data
+        with tempfile.TemporaryDirectory() as temporary:
+            data = load_session_data(ViewerTests._session(self, Path(temporary)))
+        changes, states = [], []
+        timeline = TimelineCanvas(self.root, on_change=lambda lo, hi: changes.append((lo, hi)),
+                                  on_play=states.append)
+        timeline.widget.configure(width=900, height=600)
+        timeline.widget.pack()
+        self.root.update()
+        selection = {"finger": {""}, "wrist_acc": {"x", "y", "z"}}
+        timeline.set_content(data, build_panels(data, selection, True), True, True)
+        self.addCleanup(timeline.widget.destroy)
+        return timeline, data, changes, states
+
+    def test_all_rows_share_one_time_axis(self) -> None:
+        timeline, data, changes, _states = self._timeline()
+        self.assertEqual(len(timeline.rows), 4)
+        self.assertEqual({(r[0], r[2]) for r in timeline.rows}, {(timeline.x0, timeline.x1)})
+        timeline.set_window(5.0, 4.0)
+        self.assertEqual(changes[-1], (5.0, 9.0))
+        # 同一时刻在每个子图里都画在同一个横坐标上。
+        coords = [timeline.canvas.coords(items[0]) for items in timeline.line_items]
+        starts = {round(c[0], 3) for c in coords}
+        self.assertEqual(len(starts), 1, starts)
+        self.assertEqual(len({len(c) for c in coords}), 1)
+
+    def test_window_drag_zoom_and_clamp(self) -> None:
+        from types import SimpleNamespace
+        timeline, data, changes, _states = self._timeline()
+        self.assertAlmostEqual(timeline.length, data.duration)  # 19 秒：默认 1 分钟就是整段
+        timeline.set_window(2.0, 5.0)
+        timeline.zoom(2.0, center=4.5)
+        self.assertEqual(timeline.window, (0.0, 10.0))
+        timeline.pan(10.0)
+        self.assertAlmostEqual(timeline.low + timeline.length, data.duration)
+        # 按住波形往左拖半个宽度：时间往后走半个窗口；拖动中纵轴不动。
+        timeline.set_window(2.0, 6.0)
+        limits = list(timeline.ylims)
+        x_mid = (timeline.x0 + timeline.x1) / 2
+        y_mid = (timeline.rows[0][1] + timeline.rows[0][3]) / 2
+        timeline._on_press(SimpleNamespace(x=x_mid, y=y_mid))
+        timeline._on_drag(SimpleNamespace(x=x_mid - (timeline.x1 - timeline.x0) / 2, y=y_mid))
+        self.assertAlmostEqual(timeline.low, 5.0, places=6)
+        self.assertEqual(timeline.ylims, limits)
+        timeline._on_release(None)
+        # 点总览条：跳到那一刻。
+        ox0, _oy0, ox1, _oy1 = timeline.overview_rect
+        timeline._on_overview_press(SimpleNamespace(x=ox0 + (ox1 - ox0) * 0.5))
+        timeline._on_release(None)
+        self.assertAlmostEqual(timeline.low + timeline.length / 2, data.duration / 2, places=3)
+
+    def test_play_moves_forward_in_real_time_and_stops_at_the_end(self) -> None:
+        import time
+        timeline, data, _changes, states = self._timeline()
+        timeline.set_window(0.0, 4.0)
+        timeline.play(4.0)                                   # 4 倍速
+        self.assertTrue(timeline.playing)
+        self.assertEqual(states, [True])
+        started = time.monotonic()
+        while time.monotonic() - started < 0.5:
+            self.root.update()
+        self.assertGreater(timeline.low, 1.0)                # 0.5 秒 × 4 倍 ≈ 2 秒
+        self.assertLess(timeline.low, 3.5)
+        timeline.begin_drag()                                # 一碰就暂停
+        self.assertFalse(timeline.playing)
+        timeline.end_drag()
+        timeline.set_window(data.duration - 4.5, 4.0)
+        timeline.play(16.0)
+        started = time.monotonic()
+        while timeline.playing and time.monotonic() - started < 2:
+            self.root.update()
+        self.assertFalse(timeline.playing)                   # 放到头自动停
+        self.assertAlmostEqual(timeline.low + timeline.length, data.duration)
+        self.assertEqual(states[-1], False)
+
+    def test_speed_knob(self) -> None:
+        from types import SimpleNamespace
+        from ppg_collector.tk_viewer import SpeedKnob
+        speeds = []
+        knob = SpeedKnob(self.root, speeds.append, bg="white")
+        self.addCleanup(knob.widget.destroy)
+        self.assertEqual(knob.value, 1.0)
+        knob._on_press(SimpleNamespace(y=100))
+        knob._on_drag(SimpleNamespace(y=100 - 2 * knob.DRAG_PX))  # 往上拖两档
+        self.assertEqual(knob.value, 4.0)
+        knob._on_wheel(SimpleNamespace(delta=-1))
+        self.assertEqual(speeds[-1], 2.0)
+        knob.set_index(99)
+        self.assertEqual(knob.value, 16.0)
 
 
 class SettingsTests(unittest.TestCase):

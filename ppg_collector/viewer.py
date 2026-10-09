@@ -1,19 +1,16 @@
-"""「数据查看」页：选一次采集、勾要看的信号，画成上下排列、共用时间轴的子图。
+"""「数据查看」页的数据部分：读一次采集、按勾选组织子图，以及「存成图片」。
 
-所有子图严格时间对齐：共用同一根时间轴（sharex），不管是拖进度条、滚轮缩放、
-按住拖动，还是用工具栏放大其中一个，其余的都到完全相同的时间范围。
-
-像剪辑软件的时间轴：一次只看一个时间窗口（默认 1 分钟），下面的进度条拖着走，
-窗口可以拉长看趋势、缩短看每一拍。最下面一条「总览」是整段采集的缩略波形，橙色
-框是现在看的那一段，点一下跳过去、按住拖。鼠标：滚轮放大缩小（以鼠标处为中心），
-Shift + 滚轮或触控板左右滑平移，按住波形左右拖。
+界面上交互的那张图在 tk_viewer.py（直接用 Tk 画，拖起来跟手）；这里的
+SubplotView 用 matplotlib 按当前窗口画一张，存成 PNG / PDF / SVG 放进汇报和论文。
+两边都是同一根时间轴、同样的子图，严格时间对齐。
 
 IMU 的 x / y / z 可以单独勾，也可以每个轴分开画一个子图——三条线叠在一起时
-什么也看不清。
+什么也看不清。另外可以勾「mag」，画三轴的合成量 √(x² + y² + z²)：加速度的合成
+不管手腕、方向盘怎么转都一样，看整体动得多厉害比看单轴直观。
 
-一趟 100 分钟约 13 万行。窗口很长时每条线按屏幕宽度抽稀：每一小段只留最大、最小
-值，峰一个都不丢；窗口短了就是原始的每一个点。图上的字用英文，方便直接放进汇报；
-标注名是中文，单独用能显示中文的字体。
+一趟 100 分钟约 13 万行。窗口很长时每条线按画面宽度抽稀：每一小段只留最大、最小
+值，峰一个都不丢；窗口短了就是原始的每一个点。图上的字用英文；标注名是中文，单独
+用能显示中文的字体。
 """
 
 from __future__ import annotations
@@ -22,10 +19,10 @@ import csv
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-import sys
 from typing import Callable
 
 import numpy as np
+from matplotlib.collections import PolyCollection
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 from matplotlib.ticker import MaxNLocator
@@ -36,10 +33,11 @@ from .steering import SteeringCalibration
 from .timing import interval_from_timestamps
 
 CJK_FONTS = ["Hiragino Sans GB", "STHeiti", "Arial Unicode MS", "sans-serif"]
-MAX_POINTS = 4000            # 每条线最多画这么多点（按屏幕宽度来说已经够细）
+MAX_POINTS = 4000            # 每条线最多画这么多点（按画面宽度来说已经够细）
 DEFAULT_WINDOW_S = 60.0      # 打开时先看 1 分钟
 MIN_WINDOW_S = 2.0
-AXIS_COLORS = {"x": "#1f77b4", "y": "#ff7f0e", "z": "#2ca02c"}
+AXIS_COLORS = {"x": "#1f77b4", "y": "#ff7f0e", "z": "#2ca02c", "mag": "#B03A2E"}
+MAGNITUDE = "mag"                # 三轴合成量 √(x² + y² + z²)
 SINGLE_COLOR = "#1f3a5f"
 MANEUVER_COLOR = "#534AB7"
 ENVIRONMENT_COLOR = "#0F6E56"
@@ -84,7 +82,14 @@ class SessionData:
         return all(column in self.columns for column in signal.columns)
 
     def series(self, column: str) -> np.ndarray:
-        return self.steering if column == "steering" else self.columns[column]
+        if column == "steering":
+            return self.steering
+        if column.endswith(":" + MAGNITUDE) and column not in self.columns:
+            # 三轴合成量：第一次用到时算，之后存着。
+            signal = SIGNAL_BY_KEY[column.split(":")[0]]
+            stacked = np.column_stack([self.columns[c] for c in signal.columns])
+            self.columns[column] = np.sqrt((stacked ** 2).sum(axis=1))
+        return self.columns[column]
 
     @property
     def has_labels(self) -> bool:
@@ -105,7 +110,7 @@ class Panel:
 
 
 def build_panels(data: SessionData, selection: dict[str, set[str]], split_axes: bool) -> list[Panel]:
-    """勾选 → 子图。selection[key] 是勾上的轴（x/y/z）；单个信号勾上时是 {""}。"""
+    """勾选 → 子图。selection[key] 是勾上的轴（x / y / z / mag）；单个信号勾上时是 {""}。"""
     panels: list[Panel] = []
     for signal in SIGNALS:
         chosen = selection.get(signal.key) or set()
@@ -118,6 +123,8 @@ def build_panels(data: SessionData, selection: dict[str, set[str]], split_axes: 
         else:
             picked = [(column, name, AXIS_COLORS[name])
                       for column, name in zip(signal.columns, signal.names) if name in chosen]
+            if MAGNITUDE in chosen:
+                picked.append((f"{signal.key}:{MAGNITUDE}", MAGNITUDE, AXIS_COLORS[MAGNITUDE]))
             if split_axes:
                 panels += [Panel(f"{signal.title} {name}", ((column, None, color),))
                            for column, name, color in picked]
@@ -205,14 +212,8 @@ def decimate(x: np.ndarray, y: np.ndarray, limit: int = MAX_POINTS) -> tuple[np.
     return np.concatenate([out_x, x[usable:]]), np.concatenate([out_y, y[usable:]])
 
 
-def _wheel_amount(step: float) -> float:
-    """一次滚轮事件滚了多少格。macOS 上 Tk 报的是很小的数（不是 120 的倍数）。"""
-    raw = abs(step) * (120 if sys.platform == "darwin" else 1)
-    return float(np.clip(raw, 1.0, 3.0))
-
-
 class SubplotView:
-    """画好的一张多子图：时间窗口、总览条、鼠标拖动缩放，以及按可见范围抽稀。"""
+    """用 matplotlib 画一张多子图（存图用）：共用时间轴、总览条，按可见范围抽稀。"""
 
     def __init__(
         self,
@@ -236,8 +237,6 @@ class SubplotView:
         self.overview = None
         self._window_patch = None
         self._shown: tuple[float, float] | None = None
-        self._drag: tuple | None = None
-        self._cids: list[int] = []
         figure.clear()
         timeline = show_labels and data.has_labels
         rows = len(panels) + (1 if timeline else 0)
@@ -251,33 +250,37 @@ class SubplotView:
         for i in range(rows):
             # 全部共用第一个子图的时间轴：任何一个动了，其余的到完全相同的范围。
             self.axes.append(figure.add_subplot(inner[i], sharex=self.axes[0] if self.axes else None))
+        # 拖动时每帧都要把所有刻度线、网格线重画一遍：中间的子图不画横轴刻度，
+        # 网格只留竖线，刻度少一点。
         for axis in self.axes[:-1]:
-            axis.tick_params(labelbottom=False)
+            axis.tick_params(axis="x", labelbottom=False, bottom=False)
+        self.axes[-1].xaxis.set_major_locator(MaxNLocator(nbins=7))
         panel_axes = self.axes[1:] if timeline else self.axes
         if timeline:
             self._draw_timeline(self.axes[0])
+        maneuvers = data.labels.get(MANEUVER, []) if show_labels else []
         for axis, panel in zip(panel_axes, panels):
             self._draw_panel(axis, panel)
-            if show_labels:
-                for start, end, _label in data.labels.get(MANEUVER, []):
-                    axis.axvspan(start, end, color=MANEUVER_COLOR, alpha=0.10, lw=0, zorder=0)
-        self.axes[-1].set_xlabel("Time (s)", fontsize=9)
+            if maneuvers:
+                # 所有操作段合成一个图形：几十段各画一个的话，拖一下要多画几百个图形。
+                shading = PolyCollection(
+                    [[(start, 0), (start, 1), (end, 1), (end, 0)] for start, end, _ in maneuvers],
+                    transform=axis.get_xaxis_transform(), facecolors=MANEUVER_COLOR,
+                    alpha=0.10, linewidths=0, zorder=0,
+                )
+                axis.add_collection(shading, autolim=False)
+        # 不用 set_xlabel：共用横轴时它每画一次都要量一遍所有子图的刻度字，拖起来很卡。
+        self.axes[-1].annotate("Time (s)", xy=(0.5, 0), xycoords="axes fraction", xytext=(0, -20),
+                               textcoords="offset points", ha="center", va="top", fontsize=9)
         self.overview = figure.add_subplot(outer[1])
         self._draw_overview(panels)
         title = data.csv_path.stem + (f"   ·   start {data.started}" if data.started else "")
         figure.suptitle(title, fontsize=10)
         figure.subplots_adjust(left=0.07, right=0.985, top=0.95, bottom=0.06)
 
-        # 共用横轴时，只有被操作的那个子图会发 xlim_changed，所以每个都要接。
+        # 共用横轴时，只有被改的那个子图会发 xlim_changed，所以每个都要接。
         for axis in self.axes:
             axis.callbacks.connect("xlim_changed", self._on_xlim)
-        canvas = figure.canvas
-        self._cids = [
-            canvas.mpl_connect("scroll_event", self._on_scroll),
-            canvas.mpl_connect("button_press_event", self._on_press),
-            canvas.mpl_connect("motion_notify_event", self._on_motion),
-            canvas.mpl_connect("button_release_event", self._on_release),
-        ]
         start, length = window or (0.0, min(DEFAULT_WINDOW_S, self.duration))
         self.set_window(start, length)
 
@@ -296,7 +299,7 @@ class SubplotView:
                   bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.8))
         axis.yaxis.set_major_locator(MaxNLocator(nbins=3))
         axis.tick_params(labelsize=8)
-        axis.grid(alpha=0.25)
+        axis.grid(axis="x", alpha=0.25)
         self._fit_y(axis, series, None)
         if panel.zero_line:
             axis.axhline(0, color="#8A97A8", lw=0.6)
@@ -307,10 +310,12 @@ class SubplotView:
     def _draw_timeline(self, axis) -> None:
         """最上面一条：环境、操作两行，每段一个色块，块上写标签名（块太窄就不写）。"""
         for row, group, color in ((1, ENVIRONMENT, ENVIRONMENT_COLOR), (0, MANEUVER, MANEUVER_COLOR)):
-            for start, end, label in self.data.labels.get(group, []):
-                axis.barh(row, end - start, left=start, height=0.7, color=color, alpha=0.75, lw=0)
+            spans = self.data.labels.get(group, [])
+            axis.broken_barh([(start, end - start) for start, end, _ in spans], (row - 0.35, 0.7),
+                             facecolors=color, alpha=0.75, linewidths=0)
+            for start, end, label in spans:
                 text = axis.text((start + end) / 2, row, label, ha="center", va="center", fontsize=8,
-                                 color="white", fontfamily=CJK_FONTS, clip_on=True)
+                                 color="white", fontfamily=CJK_FONTS, clip_on=True, visible=False)
                 self.timeline_texts.append((text, start, end))
         axis.set_yticks([0, 1])
         axis.set_yticklabels(["操作", "环境"], fontfamily=CJK_FONTS, fontsize=8)
@@ -358,17 +363,6 @@ class SubplotView:
         length = float(np.clip(length, min(MIN_WINDOW_S, self.duration), self.duration))
         start = float(np.clip(start, 0.0, self.duration - length))
         self.axes[0].set_xlim(start, start + length)
-        self.figure.canvas.draw_idle()
-
-    def zoom(self, factor: float, center: float | None = None) -> None:
-        low, length = self.window
-        center = low + length / 2 if center is None else center
-        new_length = float(np.clip(length * factor, min(MIN_WINDOW_S, self.duration), self.duration))
-        self.set_window(center - (center - low) * new_length / length, new_length)
-
-    def pan(self, fraction: float) -> None:
-        low, length = self.window
-        self.set_window(low + fraction * length, length)
 
     def _on_xlim(self, axis) -> None:
         low, high = axis.get_xlim()
@@ -376,15 +370,15 @@ class SubplotView:
             return
         self._shown = (low, high)
         seconds = self.data.seconds
-        first = max(0, int(np.searchsorted(seconds, low)) - 1)
-        last = min(seconds.size, int(np.searchsorted(seconds, high)) + 1)
+        first, last = self._visible_rows(low, high)
         for line, values in self.lines:
             line.set_data(*decimate(seconds[first:last], values[first:last]))
-        if self.autoscale_y and not self._toolbar_busy():
+        if self.autoscale_y:
             for panel_axis, series in self.panel_series:
                 self._fit_y(panel_axis, series, slice(first, last))
         for text, start, end in self.timeline_texts:
-            text.set_visible(end - start >= 0.03 * (high - low))
+            # 只写看得见、而且宽得放下字的那几段：画不出来的字也要排版，拖起来费时间。
+            text.set_visible(end > low and start < high and end - start >= 0.03 * (high - low))
         if self._window_patch is not None:
             # 窗口相对整段很短时（1 分钟 / 半小时）框会细得看不见，至少画这么宽。
             width = max(high - low, 0.008 * self.duration)
@@ -393,50 +387,8 @@ class SubplotView:
         if self.on_change is not None:
             self.on_change(low, high)
 
-    # ---- 鼠标 ----
-
-    def _toolbar_busy(self) -> bool:
-        """工具栏的放大镜、拖动开着时，鼠标交给工具栏。"""
-        toolbar = getattr(self.figure.canvas, "toolbar", None)
-        return toolbar is not None and getattr(toolbar, "mode", "") not in ("", None)
-
-    def _on_scroll(self, event) -> None:
-        if self._toolbar_busy() or event.inaxes not in (*self.axes, self.overview):
-            return
-        direction = 1.0 if event.step > 0 else -1.0
-        amount = _wheel_amount(event.step)
-        if "shift" in (event.key or ""):
-            self.pan(-direction * 0.08 * amount)          # 触控板左右滑、Shift + 滚轮：平移
-        else:
-            self.zoom(0.85 ** (direction * amount), event.xdata)
-
-    def _on_press(self, event) -> None:
-        if self._toolbar_busy() or event.button != 1 or event.xdata is None:
-            return
-        if event.inaxes is self.overview:
-            self._drag = ("overview",)
-            _low, length = self.window
-            self.set_window(event.xdata - length / 2, length)
-        elif event.inaxes in self.axes:
-            low, length = self.window
-            self._drag = ("pan", event.x, low, length, event.inaxes.bbox.width)
-
-    def _on_motion(self, event) -> None:
-        if self._drag is None:
-            return
-        if self._drag[0] == "overview":
-            if event.inaxes is self.overview and event.xdata is not None:
-                _low, length = self.window
-                self.set_window(event.xdata - length / 2, length)
-        else:
-            _, x0, low, length, width = self._drag
-            self.set_window(low - (event.x - x0) / max(width, 1.0) * length, length)
-
-    def _on_release(self, _event) -> None:
-        self._drag = None
-
-    def close(self) -> None:
-        """换一张图之前把鼠标事件解绑，不然旧图还在响应。"""
-        for cid in self._cids:
-            self.figure.canvas.mpl_disconnect(cid)
-        self._cids = []
+    def _visible_rows(self, low: float, high: float) -> tuple[int, int]:
+        seconds = self.data.seconds
+        first = max(0, int(np.searchsorted(seconds, low)) - 1)
+        last = min(seconds.size, int(np.searchsorted(seconds, high)) + 1)
+        return first, last

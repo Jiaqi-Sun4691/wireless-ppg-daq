@@ -11,7 +11,8 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 import numpy as np
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from .firmware import (
@@ -86,7 +87,16 @@ from .steering import (
 from .recorder import SessionRecorder, configure_ffmpeg
 from .serial_io import ReplayWorker, SerialEvent, SerialWorker, available_ports
 from .settings import AppSettings, load_settings, save_settings
-from .viewer import SIGNALS, SessionData, SubplotView, build_panels, load_session_data
+from .tk_viewer import SpeedKnob, TimelineCanvas
+from .viewer import (
+    MAGNITUDE,
+    MIN_WINDOW_S,
+    SIGNALS,
+    SessionData,
+    SubplotView,
+    build_panels,
+    load_session_data,
+)
 from .wheel_gauge import WheelGauge
 from .timing import (
     DEFAULT_INTERVAL_MS,
@@ -1830,13 +1840,14 @@ class PPGCollectorApp:
     # ---- 数据查看 ----
 
     VIEWER_DEFAULT = ("finger", "wrist")
-    VIEWER_WINDOWS = ((5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "1 分"), (300, "5 分"), (None, "全部"))
+    LENGTH_STEPS = 1000              # 窗口滑条的刻度数（对数刻度，见 _length_from_position）
 
     def _build_viewer_tab(self) -> None:
         """选一次采集、勾要看的信号，画成上下排列、共用时间轴的子图（MATLAB subplot 风格）。
 
-        所有子图严格时间对齐（见 viewer.py）。像剪辑软件：下面的进度条拖着走，
-        窗口长度可以切，鼠标滚轮缩放、按住拖。
+        所有子图严格时间对齐（见 tk_viewer.py）。像剪辑软件：进度条、窗口滑条、
+        播放 / 暂停和速度旋钮；鼠标滚轮缩放、按住拖。画图直接用 Tk 画（拖起来
+        跟手），存图时再用 matplotlib 画一张。
         """
         page = self.viewer_tab
         page.columnconfigure(1, weight=1)
@@ -1855,6 +1866,8 @@ class PPGCollectorApp:
                    command=self._refresh_viewer_sessions).grid(row=0, column=2)
         ttk.Button(top, text="打开其他 CSV…", style="Secondary.TButton",
                    command=self._open_viewer_file).grid(row=0, column=3, padx=(6, 0))
+        ttk.Button(top, text="存成图片…", style="Secondary.TButton",
+                   command=self._export_viewer).grid(row=0, column=4, padx=(6, 0))
 
         side = tk.Frame(page, bg=COLORS["surface"])
         side.grid(row=1, column=0, sticky="ns", padx=(0, 14))
@@ -1871,7 +1884,7 @@ class PPGCollectorApp:
                 tk.Label(row, text=signal.label, bg=COLORS["surface"], fg=COLORS["text"],
                          font=("Helvetica Neue", 11), width=9, anchor="w").pack(side="left")
                 checks = []
-                for name in signal.names:
+                for name in (*signal.names, MAGNITUDE):     # mag：三轴合成量 √(x²+y²+z²)
                     variable = tk.BooleanVar(value=False)
                     check = ttk.Checkbutton(row, text=name, variable=variable, command=self._draw_viewer)
                     check.pack(side="left", padx=(0, 2))
@@ -1901,12 +1914,14 @@ class PPGCollectorApp:
                  font=("Helvetica Neue", 10), wraplength=190, justify="left").pack(anchor="w", pady=(12, 0))
         tk.Label(
             side,
-            text="所有子图共用一根时间轴，怎么拖、怎么放大都严格对齐。\n\n"
+            text="所有子图共用一根时间轴，怎么拖、怎么放大都严格对齐；鼠标停在图上有一根竖线"
+                 "贯穿所有子图，下面写着那一刻的时间。\n\n"
+                 "mag：三轴合成量 √(x² + y² + z²)\n\n"
                  "滚轮：放大缩小（以鼠标处为中心）\n"
                  "Shift + 滚轮 / 触控板左右滑：平移\n"
                  "按住波形左右拖：平移\n"
-                 "最下面的总览条：点一下跳过去，按住拖\n"
-                 "工具栏的磁盘图标：存成 PNG / PDF",
+                 "总览条：点一下跳过去，按住拖\n"
+                 "速度旋钮：按住上下拖或滚轮，双击回到 1×",
             bg=COLORS["surface"], fg=COLORS["muted"], font=("Helvetica Neue", 10),
             wraplength=190, justify="left",
         ).pack(anchor="w", pady=(12, 0))
@@ -1915,9 +1930,10 @@ class PPGCollectorApp:
         plot_frame.grid(row=1, column=1, sticky="nsew")
         plot_frame.rowconfigure(0, weight=1)
         plot_frame.columnconfigure(0, weight=1)
-        self.viewer_figure = Figure(figsize=(9, 6), dpi=100, facecolor="#FFFFFF")
-        self.viewer_canvas = FigureCanvasTkAgg(self.viewer_figure, master=plot_frame)
-        self.viewer_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+        self.viewer_timeline = TimelineCanvas(
+            plot_frame, on_change=self._on_viewer_view_changed, on_play=self._on_viewer_play_state
+        )
+        self.viewer_timeline.widget.grid(row=0, column=0, sticky="nsew")
 
         nav = tk.Frame(plot_frame, bg=COLORS["surface"])
         nav.grid(row=1, column=0, sticky="ew", pady=(6, 2))
@@ -1929,19 +1945,36 @@ class PPGCollectorApp:
         self.viewer_scale.grid(row=0, column=1, sticky="ew", padx=8)
         self.viewer_time_var = tk.StringVar(value="")
         tk.Label(nav, textvariable=self.viewer_time_var, bg=COLORS["surface"], fg=COLORS["text"],
-                 font=("Menlo", 11)).grid(row=0, column=2, sticky="e")
-        windows = tk.Frame(nav, bg=COLORS["surface"])
-        windows.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        tk.Label(windows, text="窗口", bg=COLORS["surface"], fg=COLORS["text"],
-                 font=("Helvetica Neue", 11, "bold")).pack(side="left", padx=(0, 6))
-        for seconds, text in self.VIEWER_WINDOWS:
-            ttk.Button(windows, text=text, style="Secondary.TButton", width=5,
-                       command=lambda value=seconds: self._set_viewer_window(value)).pack(side="left", padx=2)
-        self.viewer_toolbar = NavigationToolbar2Tk(self.viewer_canvas, plot_frame, pack_toolbar=False)
-        self.viewer_toolbar.grid(row=2, column=0, sticky="ew")
+                 font=("Menlo", 11), width=20, anchor="e").grid(row=0, column=2, sticky="e")
+        # 窗口长度也是一根滑条：对数刻度，左边 2 秒、右边整段，短窗口那头调得更细。
+        tk.Label(nav, text="窗口", bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Helvetica Neue", 11, "bold")).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.viewer_length_scale = ttk.Scale(nav, from_=0, to=self.LENGTH_STEPS, orient="horizontal",
+                                             command=self._on_viewer_length)
+        self.viewer_length_scale.grid(row=1, column=1, sticky="ew", padx=8, pady=(6, 0))
+        self.viewer_length_var = tk.StringVar(value="")
+        tk.Label(nav, textvariable=self.viewer_length_var, bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Menlo", 11), width=20, anchor="e").grid(row=1, column=2, sticky="e", pady=(6, 0))
+        # 按住滑条：纵轴先不动、播放先停；松手再按新窗口定纵轴。
+        for scale in (self.viewer_scale, self.viewer_length_scale):
+            scale.bind("<ButtonPress-1>", lambda _event: self.viewer_timeline.begin_drag(), add="+")
+            scale.bind("<ButtonRelease-1>", lambda _event: self.viewer_timeline.end_drag(), add="+")
+
+        # 右下角：播放 / 暂停，速度旋钮。
+        player = tk.Frame(nav, bg=COLORS["surface"])
+        player.grid(row=0, column=3, rowspan=2, sticky="e", padx=(16, 0))
+        self.viewer_play_button = ttk.Button(player, text="▶ 播放", style="Primary.TButton", width=7,
+                                             command=self._toggle_viewer_play)
+        self.viewer_play_button.grid(row=0, column=0, rowspan=2, padx=(0, 10))
+        self.viewer_knob = SpeedKnob(player, on_change=self._on_viewer_speed, bg=COLORS["surface"])
+        self.viewer_knob.widget.grid(row=0, column=1, rowspan=2)
+        tk.Label(player, text="速度", bg=COLORS["surface"], fg=COLORS["muted"],
+                 font=("Helvetica Neue", 10)).grid(row=0, column=2, sticky="sw", padx=(6, 0))
+        self.viewer_speed_var = tk.StringVar(value="1×")
+        tk.Label(player, textvariable=self.viewer_speed_var, bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Menlo", 12, "bold"), width=5, anchor="w").grid(row=1, column=2, sticky="nw", padx=(6, 0))
 
         self.viewer_data: SessionData | None = None
-        self.viewer_view: SubplotView | None = None
         self.viewer_paths: list[Path] = []
         self.viewer_extra: list[Path] = []          # 「打开其他 CSV…」打开过的
         self._viewer_syncing = False
@@ -1951,6 +1984,8 @@ class PPGCollectorApp:
     def _on_viewer_tab_shown(self, _event=None) -> None:
         if self.notebook.select() == str(self.viewer_tab):
             self._refresh_viewer_sessions()
+        else:
+            self.viewer_timeline.pause()             # 切走了就别在后台播
 
     def _refresh_viewer_sessions(self) -> None:
         sessions = scan_sessions(Path(self.output_var.get()).expanduser())
@@ -2032,27 +2067,15 @@ class PPGCollectorApp:
 
     def _draw_viewer(self) -> None:
         data = self.viewer_data
-        window = None
-        if self.viewer_view is not None:
-            # 只是改了勾选：留在原来看的那一段。换了一次采集：从头开始。
-            if self.viewer_view.data is data and self.viewer_view.axes:
-                window = self.viewer_view.window
-            self.viewer_view.close()
+        timeline = self.viewer_timeline
+        # 只是改了勾选：留在原来看的那一段。换了一次采集：从头开始。
+        window = timeline.window if data is not None and timeline.data is data else None
+        panels = build_panels(data, self._viewer_selection(), self.viewer_split_var.get()) if data else []
+        timeline.set_content(data, panels, self.viewer_labels_var.get(),
+                             self.viewer_autoscale_var.get(), window)
         if data is None:
-            self.viewer_figure.clear()
-            self.viewer_figure.text(0.5, 0.5, "Pick a session above", ha="center", va="center",
-                                    color="#8A97A8", fontsize=12)
-            self.viewer_view = None
             self.viewer_time_var.set("")
-        else:
-            panels = build_panels(data, self._viewer_selection(), self.viewer_split_var.get())
-            self.viewer_view = SubplotView(
-                self.viewer_figure, data, panels, self.viewer_labels_var.get(),
-                window=window, on_change=self._on_viewer_view_changed,
-                autoscale_y=self.viewer_autoscale_var.get(),
-            )
-        self.viewer_canvas.draw_idle()
-        self.viewer_toolbar.update()                  # 工具栏的"回到全图"以这一次为准
+            self.viewer_length_var.set("")
 
     @staticmethod
     def _clock(seconds: float) -> str:
@@ -2071,27 +2094,97 @@ class PPGCollectorApp:
         try:
             self.viewer_scale.configure(to=max(data.duration - length, 0.0))
             self.viewer_scale.set(low)
+            self.viewer_length_scale.set(self._position_from_length(length))
         finally:
             self._viewer_syncing = False
-        span = f"{length:.1f} 秒" if length < 10 else f"{length:.0f} 秒" if length < 120 else f"{length / 60:.1f} 分"
-        self.viewer_time_var.set(
-            f"{self._clock(low)} – {self._clock(high)}　/　{self._clock(data.duration)}　（窗口 {span}）"
-        )
+        span = f"{length:.1f} 秒" if length < 10 else f"{length:.0f} 秒" if length < 120 else f"{length / 60:.1f} 分钟"
+        self.viewer_time_var.set(f"{self._clock(low)} – {self._clock(high)} / {self._clock(data.duration)}")
+        self.viewer_length_var.set(span)
 
     def _on_viewer_scale(self, value: str) -> None:
-        view = self.viewer_view
-        if self._viewer_syncing or view is None or not view.axes:
+        timeline = self.viewer_timeline
+        if self._viewer_syncing or timeline.data is None:
             return
-        view.set_window(float(value), view.window[1])
+        timeline.set_window(float(value), timeline.length)
+
+    def _length_from_position(self, position: float) -> float:
+        duration = self.viewer_data.duration
+        shortest = min(MIN_WINDOW_S, duration)
+        if duration <= shortest:
+            return duration
+        return shortest * (duration / shortest) ** (position / self.LENGTH_STEPS)
+
+    def _position_from_length(self, length: float) -> float:
+        # 用数据的时长：换采集时画布会先回调到这里，那时画布上还没换完。
+        if self.viewer_data is None:
+            return 0.0
+        duration = self.viewer_data.duration
+        shortest = min(MIN_WINDOW_S, duration)
+        if duration <= shortest:
+            return float(self.LENGTH_STEPS)
+        ratio = np.log(max(length, shortest) / shortest) / np.log(duration / shortest)
+        return float(np.clip(ratio, 0.0, 1.0) * self.LENGTH_STEPS)
+
+    def _on_viewer_length(self, value: str) -> None:
+        """窗口滑条：以现在看的中间为中心，拉长或缩短。"""
+        timeline = self.viewer_timeline
+        if self._viewer_syncing or timeline.data is None:
+            return
+        low, length = timeline.window
+        new_length = self._length_from_position(float(value))
+        timeline.set_window(low + length / 2 - new_length / 2, new_length)
 
     def _set_viewer_window(self, seconds: float | None) -> None:
-        """窗口长度按钮：以现在看的中间为中心，拉长或缩短。"""
-        view = self.viewer_view
-        if view is None or not view.axes:
+        """把窗口设成这么多秒（None：整段），以现在看的中间为中心。"""
+        timeline = self.viewer_timeline
+        if timeline.data is None:
             return
-        low, length = view.window
-        new_length = view.duration if seconds is None else float(seconds)
-        view.set_window(low + length / 2 - new_length / 2, new_length)
+        low, length = timeline.window
+        new_length = timeline.duration if seconds is None else float(seconds)
+        timeline.set_window(low + length / 2 - new_length / 2, new_length)
+
+    def _toggle_viewer_play(self) -> None:
+        timeline = self.viewer_timeline
+        if timeline.playing:
+            timeline.pause()
+        else:
+            timeline.play(self.viewer_knob.value)
+
+    def _on_viewer_play_state(self, playing: bool) -> None:
+        self.viewer_play_button.configure(text="⏸ 暂停" if playing else "▶ 播放")
+
+    def _on_viewer_speed(self, speed: float) -> None:
+        self.viewer_speed_var.set(f"{speed:g}×")
+        self.viewer_timeline.speed = speed               # 正在播就马上按新速度走
+
+    def _export_viewer(self) -> None:
+        """把现在看的这一段存成图片（PNG / PDF / SVG），用 matplotlib 画，放进汇报和论文。"""
+        data, timeline = self.viewer_data, self.viewer_timeline
+        if data is None or not timeline.panels:
+            messagebox.showinfo("没有可存的图", "先选一次采集、勾几个信号。")
+            return
+        low, length = timeline.window
+        path = filedialog.asksaveasfilename(
+            title="存成图片",
+            initialdir=str(data.csv_path.parent),
+            initialfile=f"{data.csv_path.stem}_{int(low)}s-{int(low + length)}s.png",
+            defaultextension=".png",
+            filetypes=[("PNG 图片", "*.png"), ("PDF", "*.pdf"), ("SVG", "*.svg")],
+        )
+        if not path:
+            return
+        rows = len(timeline.panels) + (1 if self.viewer_labels_var.get() and data.has_labels else 0)
+        figure = Figure(figsize=(12, 1.4 * rows + 1.6), dpi=150, facecolor="#FFFFFF")
+        FigureCanvasAgg(figure)
+        SubplotView(figure, data, timeline.panels, self.viewer_labels_var.get(),
+                    window=(low, length), autoscale_y=self.viewer_autoscale_var.get())
+        try:
+            figure.savefig(path)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("没有存成", str(exc))
+            return
+        self._log(f"已存图：{path}")
+        self.footer_var.set(f"已存图：{Path(path).name}")
 
     def _refresh_files_list(self) -> None:
         directory = Path(self.output_var.get()).expanduser()
@@ -3776,6 +3869,11 @@ class PPGCollectorApp:
         self.figure.subplots_adjust(bottom=min(bottom, 0.4))
 
     def _refresh_plot(self, now: float) -> None:
+        self._refresh_wheels()                     # 方向盘实时窗口在别的页也要跟着转
+        # 看不见（在别的标签页）、又没在录屏，就不画：整张图重画一次十几毫秒，
+        # 每秒 20 次白白占着 CPU，别的页（比如数据查看）拖起来就卡。
+        if not self.recorder.video_active and self.notebook.select() != str(self.capture_tab):
+            return
         self.plot_time_text.set_text(
             f"System time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
         )
@@ -3791,7 +3889,6 @@ class PPGCollectorApp:
                 values = np.concatenate([np.full(self.ORIGINAL_PLOT_WINDOW - len(values), fill), values])
             line.set_ydata(values)
         self._refresh_label_shading()
-        self._refresh_wheels()
         self.plot_canvas.draw_idle()
 
         if self.recorder.video_active and now - self.last_video_frame_at >= 0.05:

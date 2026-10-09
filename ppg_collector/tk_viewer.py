@@ -9,8 +9,9 @@
 所有子图共用同一个时间窗口 (low, length)，左右边界在屏幕上是同一列像素，竖着的
 时间刻度线一直贯穿所有子图——严格时间对齐。
 
-播放：窗口按真实时间往前走（1× 就是 1 秒走 1 秒），速度 0.5×～10×。播放和拖动
-时纵轴不动，停下来再按窗口定——一边播一边缩放，波形会忽高忽低，看着像在变。
+播放：窗口按真实时间往前走（1× 就是 1 秒走 1 秒），速度 0.5×～10×。播放和暂停
+都不动纵轴——一边播一边缩放波形忽高忽低，一按暂停就缩放也像波形变了。纵轴只在
+你自己拖完、缩放完、调完窗口松手时按新窗口重新定。
 
 画的时候窗口起点对齐到整像素：1 分钟窗口 1× 播放每帧只该挪零点几个像素，不对齐
 的话每一帧线都落在不同的半个像素上，抗锯齿把线边描得每帧不一样，看着又虚又闪。
@@ -294,9 +295,7 @@ class TimelineCanvas:
             return
         job, self._play_job = self._play_job, None
         try:
-            self.canvas.after_cancel(job)
-            if self._built:
-                self._render(rescale=self.autoscale)
+            self.canvas.after_cancel(job)         # 停在这一帧，画面什么都不改
         except tk.TclError:                       # 窗口已经关了
             return
         if self.on_play is not None:
@@ -320,7 +319,7 @@ class TimelineCanvas:
         data_step, wall_step = self.play_step()
         end = self.duration - self.length
         self.low = min(self.low + data_step, end)
-        self._render(rescale=False)                       # 播放中纵轴不动，暂停再定
+        self._render(rescale=False)                       # 播放中纵轴不动
         now = time.monotonic()
         self._next_frame += wall_step
         if self._next_frame < now - wall_step:

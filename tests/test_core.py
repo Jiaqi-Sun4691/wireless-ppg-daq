@@ -1529,7 +1529,11 @@ class TimelineCanvasTests(unittest.TestCase):
             self.root.update()
         self.assertGreater(timeline.low, 0.5)
         self.assertEqual(timeline.ylims, limits)               # 播放中没有重新缩放
+        frame = timeline.canvas.coords(timeline.line_items[0][0])
         timeline.pause()
+        # 一按暂停，画面一点都不变。
+        self.assertEqual(timeline.ylims, limits)
+        self.assertEqual(timeline.canvas.coords(timeline.line_items[0][0]), frame)
         # 分组按采样点的绝对位置：窗口起点挪了几个点，重叠的那部分一模一样。
         x, y = data.seconds, data.columns["finger"]
         a = dict(zip(*minmax_aligned(x, y, 100, 300, 4)))

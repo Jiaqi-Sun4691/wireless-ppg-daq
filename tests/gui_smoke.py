@@ -261,13 +261,23 @@ def check_viewer(app: PPGCollectorApp, summary: dict) -> None:
     assert app.notebook.select() == str(app.viewer_tab), "没有跳到数据查看页"
     assert app.viewer_data is not None and app.viewer_data.csv_path == app.recorder.csv_path
     # 这次只勾了 finger 和 wheel：手腕 PPG 灰掉；标注有，所以上面多一条标注。
-    assert "disabled" in str(app.viewer_checks["wrist"].state())
+    assert "disabled" in str(app.viewer_checks["wrist"][0].state())
     assert len(app.viewer_view.axes) == 2, len(app.viewer_view.axes)
-    app.viewer_vars["wheel_acc"].set(True)
+    for name in ("x", "y", "z"):
+        app.viewer_axis_vars[("wheel_acc", name)].set(True)
+    app.viewer_split_var.set(False)
     app._draw_viewer()
     assert len(app.viewer_view.axes) == 3
-    assert len(app.viewer_view.axes[-1].get_lines()) == 3, "方向盘加速度应该是 x/y/z 三条线"
-    app.viewer_vars["wheel_acc"].set(False)
+    assert len(app.viewer_view.axes[-1].get_lines()) == 3, "画在一起：方向盘加速度 x/y/z 三条线"
+    app.viewer_split_var.set(True)
+    app._draw_viewer()
+    assert len(app.viewer_view.axes) == 5, "分开画：x/y/z 各一个子图"
+    # 进度条、窗口按钮：所有子图一起走，严格时间对齐。
+    app._set_viewer_window(5)
+    app._on_viewer_scale("3.0")
+    limits = {axis.get_xlim() for axis in app.viewer_view.axes}
+    assert limits == {(3.0, 8.0)}, limits
+    assert app.viewer_time_var.get().startswith("0:03 – 0:08"), app.viewer_time_var.get()
     summary["viewer"] = f"{len(app.viewer_view.axes)} 个子图"
 
 

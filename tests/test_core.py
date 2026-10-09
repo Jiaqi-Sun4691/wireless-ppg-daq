@@ -1314,21 +1314,68 @@ class ViewerTests(unittest.TestCase):
         self.assertFalse(data.has(SIGNAL_BY_KEY["steering"]))
         self.assertIn("没校准", data.steering_note)
 
-    def test_one_subplot_per_signal_sharing_time(self) -> None:
-        from matplotlib.figure import Figure
-        from ppg_collector.viewer import SubplotView, load_session_data
+    def test_imu_axes_can_be_picked_and_split(self) -> None:
+        from ppg_collector.viewer import build_panels, load_session_data
         with tempfile.TemporaryDirectory() as temporary:
             data = load_session_data(self._session(Path(temporary)))
-        figure = Figure()
-        view = SubplotView(figure, data, ["finger", "wrist_acc", "steering"], show_labels=True)
-        # 标注一条 + 指端 + 手腕加速度；没校准的转角不画。
-        self.assertEqual(len(view.axes), 3)
-        self.assertEqual(len(view.axes[2].get_lines()), 3)
-        # 放大到 2 秒：画的就是原始的每一个点。
-        view.axes[2].set_xlim(1.0, 3.0)
+        selection = {"finger": {""}, "wrist_acc": {"x", "y", "z"}, "wheel_gyro": {"z"}, "steering": {""}}
+        together = build_panels(data, selection, split_axes=False)
+        # 没校准的方向盘转角画不了，自动跳过。
+        self.assertEqual([p.title for p in together], ["Finger PPG", "Wrist acc", "Wheel gyro"])
+        self.assertEqual(len(together[1].series), 3)
+        split = build_panels(data, selection, split_axes=True)
+        self.assertEqual([p.title for p in split],
+                         ["Finger PPG", "Wrist acc x", "Wrist acc y", "Wrist acc z", "Wheel gyro z"])
+        # 分开画颜色不变：x 蓝 y 橙 z 绿，分开了也认得出是哪个轴。
+        self.assertEqual([p.series[0][2] for p in split[1:4]], ["#1f77b4", "#ff7f0e", "#2ca02c"])
+
+    def test_every_subplot_stays_time_aligned(self) -> None:
+        from types import SimpleNamespace
+        from matplotlib.figure import Figure
+        from ppg_collector.viewer import SubplotView, build_panels, load_session_data
+        with tempfile.TemporaryDirectory() as temporary:
+            data = load_session_data(self._session(Path(temporary)))
+        selection = {"finger": {""}, "wrist_acc": {"x", "y", "z"}, "wheel_gyro": {"z"}}
+        seen = []
+        view = SubplotView(Figure(), data, build_panels(data, selection, True), show_labels=True,
+                           on_change=lambda low, high: seen.append((low, high)))
+        self.assertEqual(len(view.axes), 6)                  # 标注 + 5 个子图
+
+        def aligned() -> tuple[float, float]:
+            limits = {axis.get_xlim() for axis in view.axes}
+            self.assertEqual(len(limits), 1, limits)         # 所有子图同一个时间范围
+            low, high = limits.pop()
+            patch = view._window_patch                       # 总览条上的框框住同一段
+            self.assertAlmostEqual(patch.get_x() + patch.get_width() / 2, (low + high) / 2)
+            self.assertGreaterEqual(patch.get_width(), high - low - 1e-9)
+            return low, high
+
+        # 这次只有 19 秒，默认的 1 分钟窗口就是整段。
+        self.assertAlmostEqual(aligned()[1], data.duration)
+        view.set_window(2.0, 5.0)
+        self.assertEqual(aligned(), (2.0, 7.0))
+        view.zoom(2.0, center=4.5)                           # 拉长到 10 秒，左边顶到 0
+        self.assertEqual(aligned(), (0.0, 10.0))
+        view.pan(10.0)                                       # 往后拖过头：停在结尾
+        self.assertAlmostEqual(aligned()[1], data.duration)
+        view.axes[3].set_xlim(5.0, 8.0)                      # 工具栏在任意一个子图上放大
+        self.assertEqual(aligned(), (5.0, 8.0))
+        # 点总览条：跳到那一刻，窗口长度不变。
+        view._on_press(SimpleNamespace(inaxes=view.overview, xdata=12.0, button=1, x=0.0))
+        view._on_release(None)
+        low, high = aligned()
+        self.assertAlmostEqual((low + high) / 2, 12.0)
+        # 按住波形往左拖半个子图宽：时间往后走半个窗口。
+        axis = view.axes[2]
+        view._on_press(SimpleNamespace(inaxes=axis, xdata=low, button=1, x=100.0))
+        view._on_motion(SimpleNamespace(inaxes=axis, xdata=low, x=100.0 - axis.bbox.width / 2))
+        view._on_release(None)
+        self.assertAlmostEqual(aligned()[0], low + (high - low) / 2, places=3)
+        # 短窗口画的是原始的每一个点。
+        view.set_window(1.0, 2.0)
         x, _ = view.lines[0][0].get_data()
         self.assertLess(x.size, 50)
-        self.assertEqual(view.axes[1].get_xlim(), (1.0, 3.0))   # 其他子图跟着走
+        self.assertEqual(seen[-1], (1.0, 3.0))               # 进度条收到了
         self.assertEqual(len(SubplotView(Figure(), data, [], show_labels=False).axes), 0)
 
 

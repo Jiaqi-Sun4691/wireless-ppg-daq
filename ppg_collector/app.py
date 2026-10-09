@@ -86,7 +86,7 @@ from .steering import (
 from .recorder import SessionRecorder, configure_ffmpeg
 from .serial_io import ReplayWorker, SerialEvent, SerialWorker, available_ports
 from .settings import AppSettings, load_settings, save_settings
-from .viewer import SIGNALS, SessionData, SubplotView, load_session_data
+from .viewer import SIGNALS, SessionData, SubplotView, build_panels, load_session_data
 from .wheel_gauge import WheelGauge
 from .timing import (
     DEFAULT_INTERVAL_MS,
@@ -1830,9 +1830,14 @@ class PPGCollectorApp:
     # ---- 数据查看 ----
 
     VIEWER_DEFAULT = ("finger", "wrist")
+    VIEWER_WINDOWS = ((5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "1 分"), (300, "5 分"), (None, "全部"))
 
     def _build_viewer_tab(self) -> None:
-        """选一次采集、勾要看的信号，画成上下排列、共用时间轴的子图（MATLAB subplot 风格）。"""
+        """选一次采集、勾要看的信号，画成上下排列、共用时间轴的子图（MATLAB subplot 风格）。
+
+        所有子图严格时间对齐（见 viewer.py）。像剪辑软件：下面的进度条拖着走，
+        窗口长度可以切，鼠标滚轮缩放、按住拖。
+        """
         page = self.viewer_tab
         page.columnconfigure(1, weight=1)
         page.rowconfigure(1, weight=1)
@@ -1855,29 +1860,55 @@ class PPGCollectorApp:
         side.grid(row=1, column=0, sticky="ns", padx=(0, 14))
         tk.Label(side, text="要画的信号", bg=COLORS["surface"], fg=COLORS["navy"],
                  font=("Helvetica Neue", 12, "bold")).pack(anchor="w", pady=(0, 6))
-        self.viewer_vars: dict[str, tk.BooleanVar] = {}
-        self.viewer_checks: dict[str, ttk.Checkbutton] = {}
+        self.viewer_single_vars: dict[str, tk.BooleanVar] = {}
+        self.viewer_axis_vars: dict[tuple[str, str], tk.BooleanVar] = {}
+        self.viewer_checks: dict[str, list[ttk.Checkbutton]] = {}
         for signal in SIGNALS:
-            variable = tk.BooleanVar(value=signal.key in self.VIEWER_DEFAULT)
-            check = ttk.Checkbutton(side, text=signal.label, variable=variable, command=self._draw_viewer)
-            check.pack(anchor="w", pady=2)
-            self.viewer_vars[signal.key] = variable
-            self.viewer_checks[signal.key] = check
+            if signal.names:
+                # IMU：x / y / z 各自勾，想看哪个轴看哪个。
+                row = tk.Frame(side, bg=COLORS["surface"])
+                row.pack(anchor="w", fill="x", pady=1)
+                tk.Label(row, text=signal.label, bg=COLORS["surface"], fg=COLORS["text"],
+                         font=("Helvetica Neue", 11), width=9, anchor="w").pack(side="left")
+                checks = []
+                for name in signal.names:
+                    variable = tk.BooleanVar(value=False)
+                    check = ttk.Checkbutton(row, text=name, variable=variable, command=self._draw_viewer)
+                    check.pack(side="left", padx=(0, 2))
+                    self.viewer_axis_vars[(signal.key, name)] = variable
+                    checks.append(check)
+                self.viewer_checks[signal.key] = checks
+            else:
+                variable = tk.BooleanVar(value=signal.key in self.VIEWER_DEFAULT)
+                check = ttk.Checkbutton(side, text=signal.label, variable=variable, command=self._draw_viewer)
+                check.pack(anchor="w", pady=1)
+                self.viewer_single_vars[signal.key] = variable
+                self.viewer_checks[signal.key] = [check]
         ttk.Separator(side).pack(fill="x", pady=8)
+        self.viewer_split_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(side, text="IMU 三轴分开画（每轴一个子图）", variable=self.viewer_split_var,
+                        command=self._draw_viewer).pack(anchor="w", pady=1)
         self.viewer_labels_var = tk.BooleanVar(value=True)
         self.viewer_labels_check = ttk.Checkbutton(
             side, text="叠加标注", variable=self.viewer_labels_var, command=self._draw_viewer
         )
-        self.viewer_labels_check.pack(anchor="w", pady=2)
+        self.viewer_labels_check.pack(anchor="w", pady=1)
+        self.viewer_autoscale_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(side, text="纵轴跟着窗口缩放", variable=self.viewer_autoscale_var,
+                        command=self._draw_viewer).pack(anchor="w", pady=1)
         self.viewer_note_var = tk.StringVar(value="")
         tk.Label(side, textvariable=self.viewer_note_var, bg=COLORS["surface"], fg=COLORS["muted"],
-                 font=("Helvetica Neue", 10), wraplength=170, justify="left").pack(anchor="w", pady=(12, 0))
+                 font=("Helvetica Neue", 10), wraplength=190, justify="left").pack(anchor="w", pady=(12, 0))
         tk.Label(
             side,
-            text="下面的工具栏：放大镜框选放大，十字箭头拖动，小房子回到全图，磁盘图标存成 PNG / PDF。"
-                 "几个子图共用时间轴，动一个其他的跟着动。",
+            text="所有子图共用一根时间轴，怎么拖、怎么放大都严格对齐。\n\n"
+                 "滚轮：放大缩小（以鼠标处为中心）\n"
+                 "Shift + 滚轮 / 触控板左右滑：平移\n"
+                 "按住波形左右拖：平移\n"
+                 "最下面的总览条：点一下跳过去，按住拖\n"
+                 "工具栏的磁盘图标：存成 PNG / PDF",
             bg=COLORS["surface"], fg=COLORS["muted"], font=("Helvetica Neue", 10),
-            wraplength=170, justify="left",
+            wraplength=190, justify="left",
         ).pack(anchor="w", pady=(12, 0))
 
         plot_frame = tk.Frame(page, bg=COLORS["surface"])
@@ -1887,13 +1918,33 @@ class PPGCollectorApp:
         self.viewer_figure = Figure(figsize=(9, 6), dpi=100, facecolor="#FFFFFF")
         self.viewer_canvas = FigureCanvasTkAgg(self.viewer_figure, master=plot_frame)
         self.viewer_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+
+        nav = tk.Frame(plot_frame, bg=COLORS["surface"])
+        nav.grid(row=1, column=0, sticky="ew", pady=(6, 2))
+        nav.columnconfigure(1, weight=1)
+        tk.Label(nav, text="进度", bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Helvetica Neue", 11, "bold")).grid(row=0, column=0, sticky="w")
+        self.viewer_scale = ttk.Scale(nav, from_=0, to=1, orient="horizontal",
+                                      command=self._on_viewer_scale)
+        self.viewer_scale.grid(row=0, column=1, sticky="ew", padx=8)
+        self.viewer_time_var = tk.StringVar(value="")
+        tk.Label(nav, textvariable=self.viewer_time_var, bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Menlo", 11)).grid(row=0, column=2, sticky="e")
+        windows = tk.Frame(nav, bg=COLORS["surface"])
+        windows.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        tk.Label(windows, text="窗口", bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Helvetica Neue", 11, "bold")).pack(side="left", padx=(0, 6))
+        for seconds, text in self.VIEWER_WINDOWS:
+            ttk.Button(windows, text=text, style="Secondary.TButton", width=5,
+                       command=lambda value=seconds: self._set_viewer_window(value)).pack(side="left", padx=2)
         self.viewer_toolbar = NavigationToolbar2Tk(self.viewer_canvas, plot_frame, pack_toolbar=False)
-        self.viewer_toolbar.grid(row=1, column=0, sticky="ew")
+        self.viewer_toolbar.grid(row=2, column=0, sticky="ew")
 
         self.viewer_data: SessionData | None = None
         self.viewer_view: SubplotView | None = None
         self.viewer_paths: list[Path] = []
         self.viewer_extra: list[Path] = []          # 「打开其他 CSV…」打开过的
+        self._viewer_syncing = False
         self.notebook.bind("<<NotebookTabChanged>>", self._on_viewer_tab_shown, add="+")
         self._draw_viewer()
 
@@ -1958,7 +2009,8 @@ class PPGCollectorApp:
         missing = []
         for signal in SIGNALS:
             available = data.has(signal)
-            self.viewer_checks[signal.key].configure(state="normal" if available else "disabled")
+            for check in self.viewer_checks[signal.key]:
+                check.configure(state="normal" if available else "disabled")
             if not available and signal.key != "steering":
                 missing.append(signal.label)
         self.viewer_labels_check.configure(state="normal" if data.has_labels else "disabled")
@@ -1971,18 +2023,75 @@ class PPGCollectorApp:
         self._draw_viewer()
         return True
 
+    def _viewer_selection(self) -> dict[str, set[str]]:
+        selection = {key: {""} for key, variable in self.viewer_single_vars.items() if variable.get()}
+        for (key, name), variable in self.viewer_axis_vars.items():
+            if variable.get():
+                selection.setdefault(key, set()).add(name)
+        return selection
+
     def _draw_viewer(self) -> None:
         data = self.viewer_data
+        window = None
+        if self.viewer_view is not None:
+            # 只是改了勾选：留在原来看的那一段。换了一次采集：从头开始。
+            if self.viewer_view.data is data and self.viewer_view.axes:
+                window = self.viewer_view.window
+            self.viewer_view.close()
         if data is None:
             self.viewer_figure.clear()
             self.viewer_figure.text(0.5, 0.5, "Pick a session above", ha="center", va="center",
                                     color="#8A97A8", fontsize=12)
             self.viewer_view = None
+            self.viewer_time_var.set("")
         else:
-            keys = [key for key, variable in self.viewer_vars.items() if variable.get()]
-            self.viewer_view = SubplotView(self.viewer_figure, data, keys, self.viewer_labels_var.get())
+            panels = build_panels(data, self._viewer_selection(), self.viewer_split_var.get())
+            self.viewer_view = SubplotView(
+                self.viewer_figure, data, panels, self.viewer_labels_var.get(),
+                window=window, on_change=self._on_viewer_view_changed,
+                autoscale_y=self.viewer_autoscale_var.get(),
+            )
         self.viewer_canvas.draw_idle()
         self.viewer_toolbar.update()                  # 工具栏的"回到全图"以这一次为准
+
+    @staticmethod
+    def _clock(seconds: float) -> str:
+        total = int(round(seconds))
+        hours, rest = divmod(total, 3600)
+        minutes, secs = divmod(rest, 60)
+        return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+    def _on_viewer_view_changed(self, low: float, high: float) -> None:
+        """图上的时间窗口变了（拖、缩放、工具栏）：进度条和时间跟着走。"""
+        data = self.viewer_data
+        if data is None:
+            return
+        length = high - low
+        self._viewer_syncing = True
+        try:
+            self.viewer_scale.configure(to=max(data.duration - length, 0.0))
+            self.viewer_scale.set(low)
+        finally:
+            self._viewer_syncing = False
+        span = f"{length:.1f} 秒" if length < 10 else f"{length:.0f} 秒" if length < 120 else f"{length / 60:.1f} 分"
+        self.viewer_time_var.set(
+            f"{self._clock(low)} – {self._clock(high)}　/　{self._clock(data.duration)}　（窗口 {span}）"
+        )
+
+    def _on_viewer_scale(self, value: str) -> None:
+        view = self.viewer_view
+        if self._viewer_syncing or view is None or not view.axes:
+            return
+        view.set_window(float(value), view.window[1])
+
+    def _set_viewer_window(self, seconds: float | None) -> None:
+        """窗口长度按钮：以现在看的中间为中心，拉长或缩短。"""
+        view = self.viewer_view
+        if view is None or not view.axes:
+            return
+        low, length = view.window
+        new_length = view.duration if seconds is None else float(seconds)
+        view.set_window(low + length / 2 - new_length / 2, new_length)
 
     def _refresh_files_list(self) -> None:
         directory = Path(self.output_var.get()).expanduser()

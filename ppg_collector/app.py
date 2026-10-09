@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 import numpy as np
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
 
 from .firmware import (
@@ -86,6 +86,7 @@ from .steering import (
 from .recorder import SessionRecorder, configure_ffmpeg
 from .serial_io import ReplayWorker, SerialEvent, SerialWorker, available_ports
 from .settings import AppSettings, load_settings, save_settings
+from .viewer import SIGNALS, SessionData, SubplotView, load_session_data
 from .wheel_gauge import WheelGauge
 from .timing import (
     DEFAULT_INTERVAL_MS,
@@ -733,6 +734,7 @@ class PPGCollectorApp:
         self.capture_tab = ttk.Frame(self.notebook, style="Surface.TFrame", padding=12)
         self.serial_tab = ttk.Frame(self.notebook, style="Surface.TFrame", padding=12)
         self.files_tab = ttk.Frame(self.notebook, style="Surface.TFrame", padding=12)
+        self.viewer_tab = ttk.Frame(self.notebook, style="Surface.TFrame", padding=12)
         # Flashing is the very first thing a new rig needs, so it gets its own
         # top-level tab instead of hiding inside 设置.
         self.firmware_tab = ttk.Frame(self.notebook, style="Surface.TFrame", padding=16)
@@ -745,6 +747,7 @@ class PPGCollectorApp:
         self.notebook.add(self.capture_tab, text="采集")
         self.notebook.add(self.serial_tab, text="串口与日志")
         self.notebook.add(self.files_tab, text="数据文件")
+        self.notebook.add(self.viewer_tab, text="数据查看")
         self.notebook.add(self.firmware_tab, text="固件烧录")
         self.notebook.add(self.settings_tab, text="设置")
 
@@ -753,6 +756,7 @@ class PPGCollectorApp:
         self._build_plot_tab()
         self._build_serial_tab()
         self._build_files_tab()
+        self._build_viewer_tab()
         self._build_firmware_tab()
         self._build_settings_tab()
 
@@ -1695,6 +1699,14 @@ class PPGCollectorApp:
             state="disabled",
         )
         self.files_calibrate_button.grid(row=0, column=5, padx=6)
+        self.files_view_button = ttk.Button(
+            actions,
+            text="查看波形",
+            style="Secondary.TButton",
+            command=self._view_selected_session,
+            state="disabled",
+        )
+        self.files_view_button.grid(row=0, column=6, padx=6)
         self.files_delete_button = ttk.Button(
             actions,
             text="删除这次采集",
@@ -1702,7 +1714,7 @@ class PPGCollectorApp:
             command=self._delete_selected_session,
             state="disabled",
         )
-        self.files_delete_button.grid(row=0, column=6, padx=(18, 0))
+        self.files_delete_button.grid(row=0, column=7, padx=(18, 0))
 
         tk.Label(
             page,
@@ -1790,6 +1802,7 @@ class PPGCollectorApp:
         single = "normal" if len(sessions) == 1 else "disabled"
         self.files_reveal_button.configure(state=single)
         self.files_open_csv_button.configure(state=single)
+        self.files_view_button.configure(state=single)
         self.files_delete_button.configure(
             state="normal" if sessions else "disabled",
             text="删除这次采集" if len(sessions) <= 1 else f"删除选中的 {len(sessions)} 次",
@@ -1813,6 +1826,163 @@ class PPGCollectorApp:
         return len(sessions) == 1 and all(
             column in sessions[0].columns for column in ("wheel_ax", "maneuver")
         )
+
+    # ---- 数据查看 ----
+
+    VIEWER_DEFAULT = ("finger", "wrist")
+
+    def _build_viewer_tab(self) -> None:
+        """选一次采集、勾要看的信号，画成上下排列、共用时间轴的子图（MATLAB subplot 风格）。"""
+        page = self.viewer_tab
+        page.columnconfigure(1, weight=1)
+        page.rowconfigure(1, weight=1)
+
+        top = tk.Frame(page, bg=COLORS["surface"])
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        top.columnconfigure(1, weight=1)
+        tk.Label(top, text="采集", bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Helvetica Neue", 11, "bold")).grid(row=0, column=0, sticky="w")
+        self.viewer_session_var = tk.StringVar()
+        self.viewer_combo = ttk.Combobox(top, textvariable=self.viewer_session_var, state="readonly")
+        self.viewer_combo.grid(row=0, column=1, sticky="ew", padx=8)
+        self.viewer_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_viewer_session_selected())
+        ttk.Button(top, text="刷新", style="Secondary.TButton",
+                   command=self._refresh_viewer_sessions).grid(row=0, column=2)
+        ttk.Button(top, text="打开其他 CSV…", style="Secondary.TButton",
+                   command=self._open_viewer_file).grid(row=0, column=3, padx=(6, 0))
+
+        side = tk.Frame(page, bg=COLORS["surface"])
+        side.grid(row=1, column=0, sticky="ns", padx=(0, 14))
+        tk.Label(side, text="要画的信号", bg=COLORS["surface"], fg=COLORS["navy"],
+                 font=("Helvetica Neue", 12, "bold")).pack(anchor="w", pady=(0, 6))
+        self.viewer_vars: dict[str, tk.BooleanVar] = {}
+        self.viewer_checks: dict[str, ttk.Checkbutton] = {}
+        for signal in SIGNALS:
+            variable = tk.BooleanVar(value=signal.key in self.VIEWER_DEFAULT)
+            check = ttk.Checkbutton(side, text=signal.label, variable=variable, command=self._draw_viewer)
+            check.pack(anchor="w", pady=2)
+            self.viewer_vars[signal.key] = variable
+            self.viewer_checks[signal.key] = check
+        ttk.Separator(side).pack(fill="x", pady=8)
+        self.viewer_labels_var = tk.BooleanVar(value=True)
+        self.viewer_labels_check = ttk.Checkbutton(
+            side, text="叠加标注", variable=self.viewer_labels_var, command=self._draw_viewer
+        )
+        self.viewer_labels_check.pack(anchor="w", pady=2)
+        self.viewer_note_var = tk.StringVar(value="")
+        tk.Label(side, textvariable=self.viewer_note_var, bg=COLORS["surface"], fg=COLORS["muted"],
+                 font=("Helvetica Neue", 10), wraplength=170, justify="left").pack(anchor="w", pady=(12, 0))
+        tk.Label(
+            side,
+            text="下面的工具栏：放大镜框选放大，十字箭头拖动，小房子回到全图，磁盘图标存成 PNG / PDF。"
+                 "几个子图共用时间轴，动一个其他的跟着动。",
+            bg=COLORS["surface"], fg=COLORS["muted"], font=("Helvetica Neue", 10),
+            wraplength=170, justify="left",
+        ).pack(anchor="w", pady=(12, 0))
+
+        plot_frame = tk.Frame(page, bg=COLORS["surface"])
+        plot_frame.grid(row=1, column=1, sticky="nsew")
+        plot_frame.rowconfigure(0, weight=1)
+        plot_frame.columnconfigure(0, weight=1)
+        self.viewer_figure = Figure(figsize=(9, 6), dpi=100, facecolor="#FFFFFF")
+        self.viewer_canvas = FigureCanvasTkAgg(self.viewer_figure, master=plot_frame)
+        self.viewer_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+        self.viewer_toolbar = NavigationToolbar2Tk(self.viewer_canvas, plot_frame, pack_toolbar=False)
+        self.viewer_toolbar.grid(row=1, column=0, sticky="ew")
+
+        self.viewer_data: SessionData | None = None
+        self.viewer_view: SubplotView | None = None
+        self.viewer_paths: list[Path] = []
+        self.viewer_extra: list[Path] = []          # 「打开其他 CSV…」打开过的
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_viewer_tab_shown, add="+")
+        self._draw_viewer()
+
+    def _on_viewer_tab_shown(self, _event=None) -> None:
+        if self.notebook.select() == str(self.viewer_tab):
+            self._refresh_viewer_sessions()
+
+    def _refresh_viewer_sessions(self) -> None:
+        sessions = scan_sessions(Path(self.output_var.get()).expanduser())
+        current = self.viewer_data.csv_path if self.viewer_data else None
+        self.viewer_paths = [s.csv_path for s in sessions] + [
+            path for path in self.viewer_extra if path not in {s.csv_path for s in sessions}
+        ]
+        labels = [
+            f"{s.recorded_text}　·　{(s.meta or {}).get('driver') or '—'}　·　{s.duration_text}　·　{s.csv_path.name}"
+            for s in sessions
+        ] + [f"{path.name}（{path.parent}）" for path in self.viewer_paths[len(sessions):]]
+        self.viewer_combo.configure(values=labels)
+        if current in self.viewer_paths:
+            self.viewer_combo.current(self.viewer_paths.index(current))
+        elif self.viewer_paths and self.viewer_data is None:
+            self.viewer_combo.current(0)              # 默认看最近的一次
+            self._load_viewer(self.viewer_paths[0])
+        elif not self.viewer_paths:
+            self.viewer_session_var.set("保存目录里还没有采集。可以点「打开其他 CSV…」")
+
+    def _open_viewer_file(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="选一个采集 CSV",
+            initialdir=str(Path(self.output_var.get()).expanduser()),
+            filetypes=[("CSV", "*.csv")],
+        )
+        if not chosen:
+            return
+        path = Path(chosen)
+        if path not in self.viewer_extra:
+            self.viewer_extra.append(path)
+        if self._load_viewer(path):
+            self._refresh_viewer_sessions()
+
+    def _on_viewer_session_selected(self) -> None:
+        index = self.viewer_combo.current()
+        if 0 <= index < len(self.viewer_paths):
+            self._load_viewer(self.viewer_paths[index])
+
+    def _view_selected_session(self) -> None:
+        """数据文件页的「查看波形」：跳到数据查看页，画这一次。"""
+        session = self._selected_session()
+        if session is None:
+            return
+        if self._load_viewer(session.csv_path):
+            self.notebook.select(self.viewer_tab)
+            self._refresh_viewer_sessions()
+
+    def _load_viewer(self, path: Path) -> bool:
+        try:
+            data = load_session_data(path)
+        except (OSError, ValueError, StopIteration) as exc:
+            messagebox.showerror("读不了这个文件", f"{path.name}\n\n{exc}")
+            return False
+        self.viewer_data = data
+        missing = []
+        for signal in SIGNALS:
+            available = data.has(signal)
+            self.viewer_checks[signal.key].configure(state="normal" if available else "disabled")
+            if not available and signal.key != "steering":
+                missing.append(signal.label)
+        self.viewer_labels_check.configure(state="normal" if data.has_labels else "disabled")
+        notes = [f"方向盘转角：{data.steering_note}。"]
+        if missing:
+            notes.append(f"这次没有：{'、'.join(missing)}。")
+        if not data.has_labels:
+            notes.append("这次没有标注。")
+        self.viewer_note_var.set("\n".join(notes))
+        self._draw_viewer()
+        return True
+
+    def _draw_viewer(self) -> None:
+        data = self.viewer_data
+        if data is None:
+            self.viewer_figure.clear()
+            self.viewer_figure.text(0.5, 0.5, "Pick a session above", ha="center", va="center",
+                                    color="#8A97A8", fontsize=12)
+            self.viewer_view = None
+        else:
+            keys = [key for key, variable in self.viewer_vars.items() if variable.get()]
+            self.viewer_view = SubplotView(self.viewer_figure, data, keys, self.viewer_labels_var.get())
+        self.viewer_canvas.draw_idle()
+        self.viewer_toolbar.update()                  # 工具栏的"回到全图"以这一次为准
 
     def _refresh_files_list(self) -> None:
         directory = Path(self.output_var.get()).expanduser()

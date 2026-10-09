@@ -56,7 +56,7 @@ def system_has_ffmpeg() -> bool:
     )
 
 
-EXPECTED_TABS = ["采集", "串口与日志", "数据文件", "固件烧录", "设置"]
+EXPECTED_TABS = ["采集", "串口与日志", "数据文件", "数据查看", "固件烧录", "设置"]
 EXPECTED_HEADER = [
     "timestamp(ms)",
     "finger",
@@ -250,6 +250,27 @@ def finish_recording(app: PPGCollectorApp, summary: dict) -> None:
     summary["rows"] = len(rows) - 1
 
 
+def check_viewer(app: PPGCollectorApp, summary: dict) -> None:
+    """数据查看页：从数据文件页点「查看波形」跳过去，按勾选画子图。"""
+    app.output_var.set(str(app.recorder.csv_path.parents[1]))
+    app._refresh_files_list()
+    app.files_tree.selection_set(app.files_tree.get_children()[0])
+    app._update_files_buttons()
+    assert str(app.files_view_button.cget("state")) == "normal"
+    app._view_selected_session()
+    assert app.notebook.select() == str(app.viewer_tab), "没有跳到数据查看页"
+    assert app.viewer_data is not None and app.viewer_data.csv_path == app.recorder.csv_path
+    # 这次只勾了 finger 和 wheel：手腕 PPG 灰掉；标注有，所以上面多一条标注。
+    assert "disabled" in str(app.viewer_checks["wrist"].state())
+    assert len(app.viewer_view.axes) == 2, len(app.viewer_view.axes)
+    app.viewer_vars["wheel_acc"].set(True)
+    app._draw_viewer()
+    assert len(app.viewer_view.axes) == 3
+    assert len(app.viewer_view.axes[-1].get_lines()) == 3, "方向盘加速度应该是 x/y/z 三条线"
+    app.viewer_vars["wheel_acc"].set(False)
+    summary["viewer"] = f"{len(app.viewer_view.axes)} 个子图"
+
+
 def check_files_list(app: PPGCollectorApp, workspace: Path) -> None:
     """数据文件页：多选、右键菜单、批量删除的确认文案。"""
     app.output_var.set(str(workspace / "out"))
@@ -317,6 +338,7 @@ def main() -> None:
         (400, lambda: label_mistake(app)),
         (300, lambda: label_undo(app)),
         (500, lambda: finish_recording(app, summary)),
+        (0, lambda: check_viewer(app, summary)),
         (0, lambda: check_files_list(app, workspace)),
     ]
 
@@ -354,7 +376,8 @@ def main() -> None:
         raise failures[0]
     print(
         f"GUI 自检通过：收到 {summary['samples']} 个样本，"
-        f"写入 {summary['rows']} 行 CSV，录屏 {summary['video']}，标注 {summary['labels']}"
+        f"写入 {summary['rows']} 行 CSV，录屏 {summary['video']}，标注 {summary['labels']}，"
+        f"数据查看 {summary['viewer']}"
     )
 
 

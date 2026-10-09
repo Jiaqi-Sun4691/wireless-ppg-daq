@@ -1270,6 +1270,68 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(meta["sample_interval_ms"], 96)
 
 
+class ViewerTests(unittest.TestCase):
+    """数据查看页：读一次采集、按勾选画子图、放大后换回原始分辨率。"""
+
+    def _session(self, directory: Path) -> Path:
+        from ppg_collector.viewer import load_session_data  # noqa: F401  (确认能导入)
+        sample = parse_serial_line(SAMPLE_LINE).payload
+        recorder = SessionRecorder()
+        recorder.start(directory, "viewer", False)
+        for i in range(400):
+            maneuver = "左转" if 100 <= i < 150 else ""
+            recorder.write_sample(
+                replace(sample, timestamp_ms=1000 + 48 * i, finger=2000 + int(500 * np.sin(i / 3))),
+                ("平直路", maneuver),
+            )
+        recorder.stop()
+        return recorder.csv_path
+
+    def test_decimate_keeps_peaks_and_limits_points(self) -> None:
+        from ppg_collector.viewer import decimate
+        x = np.arange(100_000, dtype=float)
+        y = np.sin(x / 50)
+        y[51_234] = 9.0                                  # 一个尖峰
+        dx, dy = decimate(x, y, 4000)
+        self.assertLessEqual(dx.size, 4100)
+        self.assertEqual(dy.max(), 9.0)
+        self.assertTrue(np.all(np.diff(dx) >= 0))
+        small = np.arange(10.0)
+        self.assertIs(decimate(small, small)[0], small)
+
+    def test_session_is_read_with_labels(self) -> None:
+        from ppg_collector.viewer import SIGNAL_BY_KEY, load_session_data
+        with tempfile.TemporaryDirectory() as temporary:
+            data = load_session_data(self._session(Path(temporary)))
+        self.assertAlmostEqual(data.seconds[-1], 399 * 0.048, places=3)
+        self.assertTrue(data.has(SIGNAL_BY_KEY["finger"]))
+        self.assertTrue(data.has(SIGNAL_BY_KEY["wheel_acc"]))
+        [(start, end, label)] = data.labels[MANEUVER]
+        self.assertEqual(label, "左转")
+        self.assertAlmostEqual(start, 100 * 0.048, places=3)
+        self.assertAlmostEqual(end, 150 * 0.048, places=3)
+        # 这次采集时方向盘没校准：没有转角，说得出为什么。
+        self.assertFalse(data.has(SIGNAL_BY_KEY["steering"]))
+        self.assertIn("没校准", data.steering_note)
+
+    def test_one_subplot_per_signal_sharing_time(self) -> None:
+        from matplotlib.figure import Figure
+        from ppg_collector.viewer import SubplotView, load_session_data
+        with tempfile.TemporaryDirectory() as temporary:
+            data = load_session_data(self._session(Path(temporary)))
+        figure = Figure()
+        view = SubplotView(figure, data, ["finger", "wrist_acc", "steering"], show_labels=True)
+        # 标注一条 + 指端 + 手腕加速度；没校准的转角不画。
+        self.assertEqual(len(view.axes), 3)
+        self.assertEqual(len(view.axes[2].get_lines()), 3)
+        # 放大到 2 秒：画的就是原始的每一个点。
+        view.axes[2].set_xlim(1.0, 3.0)
+        x, _ = view.lines[0][0].get_data()
+        self.assertLess(x.size, 50)
+        self.assertEqual(view.axes[1].get_xlim(), (1.0, 3.0))   # 其他子图跟着走
+        self.assertEqual(len(SubplotView(Figure(), data, [], show_labels=False).axes), 0)
+
+
 class SettingsTests(unittest.TestCase):
     def test_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

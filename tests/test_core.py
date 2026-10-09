@@ -1475,6 +1475,39 @@ class TimelineCanvasTests(unittest.TestCase):
         self.assertAlmostEqual(timeline.low + timeline.length, data.duration)
         self.assertEqual(states[-1], False)
 
+    def test_drawing_snaps_to_whole_pixels(self) -> None:
+        """起点对齐到整像素：线整像素平移、形状不变；没挪满一个像素就不重画。"""
+        timeline, data, _changes, _states = self._timeline()
+        timeline.set_window(1.0, 8.0)
+        per_second = (timeline.x1 - timeline.x0) / timeline.length
+        for low in (1.0, 1.013, 2.37, 3.9999, 5.5):
+            timeline.set_window(low, 8.0)
+            offset = timeline._draw_low * per_second
+            self.assertAlmostEqual(offset, round(offset), places=6)
+            self.assertLess(abs(timeline._draw_low - low), 1 / per_second)
+        timeline.set_window(round(5.5 * per_second) / per_second, 8.0)  # 正好在整像素上
+        before = timeline.canvas.coords(timeline.line_items[0][0])
+        timeline.set_window(timeline.low + 0.2 / per_second, 8.0)   # 不到一个像素
+        self.assertEqual(timeline.canvas.coords(timeline.line_items[0][0]), before)
+        # 挪了整 3 个像素：同一个采样点正好往左 3 个像素。
+        timeline.set_window(timeline._draw_low + 3 / per_second, 8.0)
+        after = timeline.canvas.coords(timeline.line_items[0][0])
+        shifted = {round(x + 3, 4) for x in after[0::2]}
+        original = {round(x, 4) for x in before[0::2]}
+        self.assertGreater(len(shifted & original), 0.9 * len(original))
+
+    def test_playback_moves_the_same_whole_pixels_every_frame(self) -> None:
+        timeline, data, _changes, _states = self._timeline()
+        timeline.set_window(0.0, 8.0)
+        per_pixel = timeline.length / (timeline.x1 - timeline.x0)
+        for speed in (0.5, 1.0, 2.0, 4.0, 10.0):
+            timeline.speed = speed
+            data_step, wall_step = timeline.play_step()
+            pixels = data_step / per_pixel
+            self.assertAlmostEqual(pixels, round(pixels), places=6)         # 整像素
+            self.assertGreaterEqual(wall_step, timeline.PLAY_MIN_FRAME_S - 1e-9)
+            self.assertAlmostEqual(data_step / wall_step, speed, places=6)   # 速度没变
+
     def test_speed_slider_maps_half_to_ten_times(self) -> None:
         from ppg_collector.tk_viewer import position_from_speed, speed_from_position
         self.assertEqual(speed_from_position(0.0), 0.5)

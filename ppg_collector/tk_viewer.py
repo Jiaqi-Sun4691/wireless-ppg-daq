@@ -11,6 +11,12 @@
 
 播放：窗口按真实时间往前走（1× 就是 1 秒走 1 秒），速度 0.5×～10×。播放和拖动
 时纵轴不动，停下来再按窗口定——一边播一边缩放，波形会忽高忽低，看着像在变。
+
+画的时候窗口起点对齐到整像素：1 分钟窗口 1× 播放每帧只该挪零点几个像素，不对齐
+的话每一帧线都落在不同的半个像素上，抗锯齿把线边描得每帧不一样，看着又虚又闪。
+对齐以后线是整像素整像素地平移，形状一帧都不变；没挪满一个像素的帧干脆不重画。
+播放时每一帧挪的像素数也固定（按速度算好每隔多久挪一次）：每帧忽而挪 1 个、忽而
+挪 3 个像素，速度没变也看着一抖一抖的。
 """
 
 from __future__ import annotations
@@ -127,7 +133,7 @@ class TimelineCanvas:
     OVERVIEW_H = 44
     OVERVIEW_GAP = 6
 
-    PLAY_FRAME_MS = 1                # 屏幕刷新完就走下一帧：能多快就多快，按真实时间推进
+    PLAY_MIN_FRAME_S = 1 / 30        # 播放每帧至少隔这么久（画一帧要十几到几十毫秒）
 
     def __init__(
         self,
@@ -146,7 +152,9 @@ class TimelineCanvas:
         self.on_play = on_play
         self.speed = 1.0
         self._play_job: str | None = None
-        self._last_tick = 0.0
+        self._next_frame = 0.0
+        self._draw_low = 0.0                          # 实际画的窗口起点（对齐到整像素）
+        self._drawn: tuple | None = None              # 上一帧画的是什么，没变就不重画
         self.data: SessionData | None = None
         self.panels: list[Panel] = []
         self.show_labels = True
@@ -263,7 +271,10 @@ class TimelineCanvas:
             return
         if self.low + self.length >= self.duration - 1e-6:
             self.set_window(0.0, self.length)            # 已经到头：从头放
-        self._last_tick = time.monotonic()
+        # 起点先落到整像素上，之后每帧都挪整数个像素，一直在格子上。
+        per_pixel = self.length / (self.x1 - self.x0)
+        self.low = round(self.low / per_pixel) * per_pixel
+        self._next_frame = time.monotonic()
         self._schedule_tick()
         if self.on_play is not None:
             self.on_play(True)
@@ -275,7 +286,8 @@ class TimelineCanvas:
 
     def _queue_tick(self) -> None:
         if self._play_job is not None:
-            self._play_job = self.canvas.after(self.PLAY_FRAME_MS, self._play_tick)
+            delay = max(1, round((self._next_frame - time.monotonic()) * 1000))
+            self._play_job = self.canvas.after(delay, self._play_tick)
 
     def pause(self) -> None:
         if self._play_job is None:
@@ -296,13 +308,23 @@ class TimelineCanvas:
         except tk.TclError:                       # 窗口已经关了
             self._play_job = None
 
+    def play_step(self) -> tuple[float, float]:
+        """每一帧挪多少（数据里的秒）、隔多久（真实的秒）：挪整数个像素，间隔不短于
+        PLAY_MIN_FRAME_S。比如 1 分钟窗口 1×：每 60 ms 挪 1 个像素；4×：每 30 ms 挪 2 个。"""
+        per_pixel = self.length / (self.x1 - self.x0)          # 一个像素是几秒数据
+        pixels_per_second = self.speed / per_pixel
+        pixels = max(1, math.ceil(pixels_per_second * self.PLAY_MIN_FRAME_S))
+        return pixels * per_pixel, pixels / pixels_per_second
+
     def _advance(self) -> None:
-        now = time.monotonic()
-        step = self.speed * (now - self._last_tick)       # 按真实流逝的时间走，不受帧率影响
-        self._last_tick = now
+        data_step, wall_step = self.play_step()
         end = self.duration - self.length
-        self.low = min(self.low + step, end)
+        self.low = min(self.low + data_step, end)
         self._render(rescale=False)                       # 播放中纵轴不动，暂停再定
+        now = time.monotonic()
+        self._next_frame += wall_step
+        if self._next_frame < now - wall_step:
+            self._next_frame = now                        # 跟不上就别补：宁可慢一点，也不跳一大步
         if self.low >= end - 1e-9:
             self._play_job = None
             if self.on_play is not None:
@@ -337,6 +359,7 @@ class TimelineCanvas:
         canvas.delete("all")
         self.ocanvas.delete("all")
         self._built = False
+        self._drawn = None
         if self.data is None:
             canvas.create_text(canvas.winfo_width() / 2, canvas.winfo_height() / 2,
                                text="在上面选一次采集", fill=MUTED, font=FONT)
@@ -419,11 +442,19 @@ class TimelineCanvas:
     # ---- 每一帧 ----
 
     def _x(self, t: np.ndarray | float):
-        return self.x0 + (np.asarray(t) - self.low) / self.length * (self.x1 - self.x0)
+        return self.x0 + (np.asarray(t) - self._draw_low) / self.length * (self.x1 - self.x0)
 
     def _render(self, rescale: bool) -> None:
         canvas, data = self.canvas, self.data
-        low, high = self.low, self.low + self.length
+        # 起点对齐到整像素（见文件开头）。self.low 保持精确，播放才不会越走越慢。
+        per_second = (self.x1 - self.x0) / self.length
+        self._draw_low = min(round(self.low * per_second) / per_second, self.duration - self.length)
+        low, high = self._draw_low, self._draw_low + self.length
+        frame = (low, self.length, self.x0, self.x1)
+        if not rescale and frame == self._drawn:
+            self._move_overview()                         # 没挪满一个像素：主图不用重画
+            return
+        self._drawn = frame
         seconds = data.seconds
         first = max(0, int(np.searchsorted(seconds, low)) - 1)
         last = min(seconds.size, int(np.searchsorted(seconds, high)) + 1)
@@ -507,16 +538,20 @@ class TimelineCanvas:
                     canvas.coords(text, (left + right) / 2, (row0 + row1) / 2)
                     canvas.itemconfigure(text, text=label, state="normal" if right - left >= 34 else "hidden")
 
-        # 总览上的框。
-        ox0, oy0, ox1, oy1 = self.overview_rect
-        left = ox0 + low / self.duration * (ox1 - ox0)
-        right = ox0 + high / self.duration * (ox1 - ox0)
-        if right - left < 4:
-            middle = (left + right) / 2
-            left, right = middle - 2, middle + 2
-        self.ocanvas.coords(self.window_item, left, oy0 + 1, right, oy1 - 1)
         if created:
             self._restack()
+        self._move_overview()
+
+    def _move_overview(self) -> None:
+        """总览上的框跟着走（也对齐到整像素），进度条、时间跟着更新。"""
+        low, high = self.low, self.low + self.length
+        ox0, oy0, ox1, oy1 = self.overview_rect
+        left = round(ox0 + low / self.duration * (ox1 - ox0))
+        right = round(ox0 + high / self.duration * (ox1 - ox0))
+        if right - left < 4:
+            middle = (left + right) // 2
+            left, right = middle - 2, middle + 2
+        self.ocanvas.coords(self.window_item, left, oy0 + 1, right, oy1 - 1)
         if self.on_change is not None:
             self.on_change(low, high)
 

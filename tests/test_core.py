@@ -1407,6 +1407,25 @@ class TimelineCanvasTests(unittest.TestCase):
         self.assertEqual(len(starts), 1, starts)
         self.assertEqual(len({len(c) for c in coords}), 1)
 
+    def test_every_sample_is_drawn_and_dotted_when_zoomed_in(self) -> None:
+        timeline, data, _changes, _states = self._timeline()
+        width = timeline.x1 - timeline.x0
+        # 采样点比像素少：一个不落。
+        timeline.set_window(0.0, data.duration)
+        drawn = len(timeline.canvas.coords(timeline.line_items[0][0])) // 2
+        self.assertGreaterEqual(drawn, data.seconds.size)
+        # 放大到点与点隔开 4 像素以上：每个采样点一个圆点。
+        timeline.set_window(5.0, 2.0)
+        inside = int(((data.seconds > 5.0) & (data.seconds < 7.0)).sum())
+        self.assertGreater(width / inside, 4)
+        visible = [d for d in timeline.dot_pools[0][0]
+                   if timeline.canvas.itemcget(d, "state") != "hidden"]
+        self.assertAlmostEqual(len(visible), inside, delta=1)
+        # 缩回去，圆点收起来。
+        timeline.set_window(0.0, data.duration)
+        self.assertTrue(all(timeline.canvas.itemcget(d, "state") == "hidden"
+                            for d in timeline.dot_pools[0][0]))
+
     def test_window_drag_zoom_and_clamp(self) -> None:
         from types import SimpleNamespace
         timeline, data, changes, _states = self._timeline()

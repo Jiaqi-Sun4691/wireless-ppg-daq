@@ -43,6 +43,8 @@ GRID = "#E3E8EF"
 TEXT = "#3B4A5C"
 MUTED = "#7B8794"
 SHADE = "#ECE9F7"            # 操作时间段的浅紫（Tk 画布不支持半透明，用实色铺在最底下）
+DOT_MIN_SPACING_PX = 4       # 相邻采样点隔这么多像素以上，每个采样点画一个小圆点
+DOT_RADIUS = 1.8
 
 
 def nice_ticks(low: float, high: float, count: int = 5) -> list[float]:
@@ -117,6 +119,7 @@ class TimelineCanvas:
         self.panels: list[Panel] = []
         self.show_labels = True
         self.autoscale = True
+        self.show_samples = True
         self.low, self.length = 0.0, DEFAULT_WINDOW_S
         self.ylims: list[tuple[float, float]] = []
         self.rows: list[tuple[float, float, float, float]] = []   # 每个子图的 (x0, y0, x1, y1)
@@ -166,10 +169,12 @@ class TimelineCanvas:
         show_labels: bool,
         autoscale: bool,
         window: tuple[float, float] | None = None,
+        show_samples: bool = True,
     ) -> None:
         self.pause()
         self.data, self.panels = data, panels
         self.show_labels, self.autoscale = show_labels, autoscale
+        self.show_samples = show_samples
         if window is not None:
             self.low, self.length = window
         else:
@@ -308,6 +313,7 @@ class TimelineCanvas:
         # 从下往上叠：阴影 → 时间刻度竖线 → 波形 → 框 → 子图名。用 tag 管层次。
         self.shade_pools: list[list[int]] = [[] for _ in self.panels]
         self.line_items: list[list[int]] = []
+        self.dot_pools: list[list[list[int]]] = [[[] for _ in panel.series] for panel in self.panels]
         self.ytick_pools: list[list[int]] = [[] for _ in self.panels]
         for rect, panel in zip(self.rows, self.panels):
             canvas.create_rectangle(*rect, outline=FRAME, tags=("frame",))
@@ -418,16 +424,26 @@ class TimelineCanvas:
             x0, y0, x1, y1 = rect
             ylo, yhi = self.ylims[i]
             span = (yhi - ylo) or 1.0
-            for item, (column, _name, _color) in zip(self.line_items[i], panel.series):
+            for j, (item, (column, _name, color)) in enumerate(zip(self.line_items[i], panel.series)):
                 values = data.series(column)
-                # 每两个像素一对最大最小值就够了：再多屏幕上也分不出来，只会拖慢刷新。
-                xs, ys = decimate(seconds[first:last], values[first:last], width)
+                # 每一列像素一对最大、最小值：采样点比像素少时一个不落，比像素多时
+                # 同一列里的点屏幕上本来就分不开，留下最大最小值，峰一个都不丢。
+                xs, ys = decimate(seconds[first:last], values[first:last], 2 * width)
                 if xs.size < 2:
                     canvas.coords(item, 0, 0, 0, 0)
                     continue
                 px = np.clip(self._x(xs), x0, x1)
                 py = np.clip(y1 - (ys - ylo) / span * (y1 - y0), y0 + 1, y1 - 1)
                 canvas.coords(item, *np.column_stack([px, py]).ravel().tolist())
+                # 放大到相邻采样点隔开 4 像素以上：每个采样点画一个小圆点，看得清点在哪。
+                spaced = self.show_samples and xs.size > 1 and (x1 - x0) / xs.size >= DOT_MIN_SPACING_PX
+                inside = [(x, y) for x, y in zip(px, py) if x0 < x < x1] if spaced else []
+                dots = self._pool(self.dot_pools[i][j], len(inside),
+                                  lambda c=color: canvas.create_oval(0, 0, 0, 0, fill=c, outline="",
+                                                                     tags=("line",)))
+                for (x, y), dot in zip(inside, dots):
+                    canvas.coords(dot, x - DOT_RADIUS, y - DOT_RADIUS, x + DOT_RADIUS, y + DOT_RADIUS)
+                    canvas.itemconfigure(dot, state="normal")
             shades = self._pool(self.shade_pools[i], len(maneuvers),
                                 lambda: canvas.create_rectangle(0, 0, 0, 0, fill=SHADE, outline="",
                                                                 tags=("shade",)))

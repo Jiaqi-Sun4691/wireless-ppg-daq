@@ -1909,6 +1909,9 @@ class PPGCollectorApp:
         self.viewer_autoscale_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(side, text="纵轴跟着窗口缩放", variable=self.viewer_autoscale_var,
                         command=self._draw_viewer).pack(anchor="w", pady=1)
+        self.viewer_samples_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(side, text="放大后画出每个采样点", variable=self.viewer_samples_var,
+                        command=self._draw_viewer).pack(anchor="w", pady=1)
         self.viewer_note_var = tk.StringVar(value="")
         tk.Label(side, textvariable=self.viewer_note_var, bg=COLORS["surface"], fg=COLORS["muted"],
                  font=("Helvetica Neue", 10), wraplength=190, justify="left").pack(anchor="w", pady=(12, 0))
@@ -2072,7 +2075,7 @@ class PPGCollectorApp:
         window = timeline.window if data is not None and timeline.data is data else None
         panels = build_panels(data, self._viewer_selection(), self.viewer_split_var.get()) if data else []
         timeline.set_content(data, panels, self.viewer_labels_var.get(),
-                             self.viewer_autoscale_var.get(), window)
+                             self.viewer_autoscale_var.get(), window, self.viewer_samples_var.get())
         if data is None:
             self.viewer_time_var.set("")
             self.viewer_length_var.set("")

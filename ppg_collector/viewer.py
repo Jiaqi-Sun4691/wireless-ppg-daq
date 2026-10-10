@@ -8,6 +8,9 @@ IMU 的 x / y / z 可以单独勾，也可以每个轴分开画一个子图—�
 什么也看不清。另外可以勾「mag」，画三轴的合成量 √(x² + y² + z²)：加速度的合成
 不管手腕、方向盘怎么转都一样，看整体动得多厉害比看单轴直观。
 
+「前后加速度」「上下加速度」是把方向盘 IMU 换到车的坐标里（vehicle.py）：前后看踩油门、
+刹车，上下看路面颠簸。要这次采集时方向盘校准过；打开时现算，不写回 CSV。
+
 一趟 100 分钟约 13 万行。窗口很长时每条线按画面宽度抽稀：每一小段只留最大、最小
 值，峰一个都不丢；窗口短了就是原始的每一个点。图上的字用英文；标注名是中文，单独
 用能显示中文的字体。
@@ -31,6 +34,7 @@ from matplotlib.transforms import blended_transform_factory
 from .labels import ENVIRONMENT, MANEUVER
 from .steering import SteeringCalibration
 from .timing import interval_from_timestamps
+from .vehicle import vehicle_acceleration
 
 CJK_FONTS = ["Hiragino Sans GB", "STHeiti", "Arial Unicode MS", "sans-serif"]
 MAX_POINTS = 4000            # 每条线最多画这么多点（按画面宽度来说已经够细）
@@ -51,6 +55,7 @@ class Signal:
     title: str                       # 子图里写的英文名
     columns: tuple[str, ...]
     names: tuple[str, ...] = ()      # 多轴信号每一轴的名字（x / y / z）
+    zero_line: bool = False          # 子图里画一条 0 线
 
 
 SIGNALS = (
@@ -61,8 +66,11 @@ SIGNALS = (
     Signal("wrist_gyro", "手腕角速度", "Wrist gyro", ("wrist_gx", "wrist_gy", "wrist_gz"), ("x", "y", "z")),
     Signal("wheel_acc", "方向盘加速度", "Wheel acc", ("wheel_ax", "wheel_ay", "wheel_az"), ("x", "y", "z")),
     Signal("wheel_gyro", "方向盘角速度", "Wheel gyro", ("wheel_gx", "wheel_gy", "wheel_gz"), ("x", "y", "z")),
-    Signal("steering", "方向盘转角", "Steering (deg)", ()),
+    Signal("steering", "方向盘转角", "Steering (deg)", (), zero_line=True),
+    Signal("vehicle_forward", "前后加速度", "Longitudinal acc (g)", ("vehicle_forward",), zero_line=True),
+    Signal("vehicle_vertical", "上下加速度", "Vertical acc (g)", ("vehicle_vertical",), zero_line=True),
 )
+VEHICLE_KEYS = ("vehicle_forward", "vehicle_vertical")
 SIGNAL_BY_KEY = {signal.key: signal for signal in SIGNALS}
 
 
@@ -75,6 +83,7 @@ class SessionData:
     steering: np.ndarray | None = None
     started: str = ""
     steering_note: str = ""                              # 方向盘转角从哪来的，或者为什么没有
+    vehicle_note: str = ""                               # 前后、上下加速度同上
 
     def has(self, signal: Signal) -> bool:
         if signal.key == "steering":
@@ -119,7 +128,8 @@ def build_panels(data: SessionData, selection: dict[str, set[str]], split_axes: 
         if signal.key == "steering":
             panels.append(Panel(signal.title, (("steering", None, SINGLE_COLOR),), zero_line=True))
         elif not signal.names:
-            panels.append(Panel(signal.title, ((signal.columns[0], None, SINGLE_COLOR),)))
+            panels.append(Panel(signal.title, ((signal.columns[0], None, SINGLE_COLOR),),
+                                zero_line=signal.zero_line))
         else:
             picked = [(column, name, AXIS_COLORS[name])
                       for column, name in zip(signal.columns, signal.names) if name in chosen]
@@ -169,11 +179,22 @@ def load_session_data(csv_path: Path) -> SessionData:
     }
     started = rows[0][index["system_time"]] if "system_time" in index else ""
     data = SessionData(csv_path, seconds, columns, labels, started=started)
-    _attach_steering(data, stamps)
+    calibration = _session_calibration(csv_path)
+    _attach_steering(data, stamps, calibration)
+    _attach_vehicle(data, calibration)
     return data
 
 
-def _attach_steering(data: SessionData, stamps: np.ndarray) -> None:
+def _session_calibration(csv_path: Path) -> SteeringCalibration | None:
+    """这次采集时记下的方向盘校准（session.json 里），没有就是 None。"""
+    try:
+        meta = json.loads((csv_path.parent / "session.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    return SteeringCalibration.from_dict(meta.get("steering_calibration")) if isinstance(meta, dict) else None
+
+
+def _attach_steering(data: SessionData, stamps: np.ndarray, calibration: SteeringCalibration | None) -> None:
     """方向盘转角：点过「校准标注」的 CSV 里就有；没有的话用这次采集记下的校准现算。"""
     if "steering_deg" in data.columns:
         data.steering = data.columns.pop("steering_deg")
@@ -183,17 +204,31 @@ def _attach_steering(data: SessionData, stamps: np.ndarray) -> None:
     if not all(column in data.columns for column in acc_columns):
         data.steering_note = "这次采集没有方向盘 IMU"
         return
-    try:
-        meta = json.loads((data.csv_path.parent / "session.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        meta = {}
-    calibration = SteeringCalibration.from_dict(meta.get("steering_calibration"))
     if calibration is None:
         data.steering_note = "这次采集时方向盘还没校准"
         return
     acc = np.column_stack([data.columns[column] for column in acc_columns])
     data.steering = calibration.angles(acc, interval_from_timestamps(stamps[:2000]))
     data.steering_note = "用这次采集时记下的方向盘校准算的"
+
+
+def _attach_vehicle(data: SessionData, calibration: SteeringCalibration | None) -> None:
+    """前后、上下加速度：方向盘 IMU 按校准的转向柱方向换到车的坐标，逐点算。"""
+    acc_columns = ("wheel_ax", "wheel_ay", "wheel_az")
+    if not all(column in data.columns for column in acc_columns):
+        data.vehicle_note = "这次采集没有方向盘 IMU"
+        return
+    if calibration is None:
+        data.vehicle_note = "这次采集时方向盘还没校准，不知道转向柱朝哪"
+        return
+    acc = np.column_stack([data.columns[column] for column in acc_columns])
+    result = vehicle_acceleration(acc, calibration.axis)
+    if result is None:
+        data.vehicle_note = "方向盘 IMU 没有读数"
+        return
+    data.columns["vehicle_forward"] = result.forward
+    data.columns["vehicle_vertical"] = result.vertical
+    data.vehicle_note = f"方向盘 IMU 按校准换到车的坐标，逐点算、没平滑（转向柱倾角 {result.tilt_deg:.1f}°）"
 
 
 def decimate(x: np.ndarray, y: np.ndarray, limit: int = MAX_POINTS) -> tuple[np.ndarray, np.ndarray]:

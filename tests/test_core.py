@@ -1336,6 +1336,31 @@ class ViewerTests(unittest.TestCase):
         together = build_panels(data, {"wheel_gyro": {"x", "y", "z", "mag"}}, split_axes=False)
         self.assertEqual([name for _c, name, _col in together[0].series], ["x", "y", "z", "mag"])
 
+    def test_vehicle_acceleration_needs_calibration(self) -> None:
+        from ppg_collector.viewer import SIGNAL_BY_KEY, build_panels, load_session_data
+        with tempfile.TemporaryDirectory() as temporary:
+            csv_path = self._session(Path(temporary))
+            data = load_session_data(csv_path)
+            self.assertFalse(data.has(SIGNAL_BY_KEY["vehicle_forward"]))
+            self.assertIn("没校准", data.vehicle_note)
+            meta_path = csv_path.parent / "session.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+            meta["steering_calibration"] = {
+                "axis": [0.0, 0.6, 0.8], "zero": [1.0, 0.0, 0.0], "left_sign": 1,
+                "left_lock_deg": 450.0, "right_lock_deg": 450.0, "planarity": 0.01,
+            }
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            data = load_session_data(csv_path)
+        self.assertIn("倾角", data.vehicle_note)
+        panels = build_panels(data, {"vehicle_forward": {""}, "vehicle_vertical": {""}}, split_axes=True)
+        self.assertEqual([p.title for p in panels], ["Longitudinal acc (g)", "Vertical acc (g)"])
+        self.assertTrue(all(p.zero_line for p in panels))
+        # 逐点算：和原始数据一样多行；方向盘读数一直不变 = 车没动，两条都是 0。
+        for panel in panels:
+            values = data.series(panel.series[0][0])
+            self.assertEqual(values.size, data.seconds.size)
+            self.assertTrue(np.allclose(values, 0.0, atol=1e-9))
+
     def test_saved_picture_is_time_aligned(self) -> None:
         from matplotlib.figure import Figure
         from ppg_collector.viewer import SubplotView, build_panels, load_session_data
@@ -1361,6 +1386,53 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(format_time(3725, 60), "1:02:05")
         self.assertEqual(format_value(1500, 500), "1500")
         self.assertEqual(format_value(0.25, 0.05), "0.25")
+
+
+class VehicleTests(unittest.TestCase):
+    """方向盘 IMU → 车的前后、上下加速度：不管方向盘转到哪，算出来都一样。"""
+
+    TILT = np.radians(27.0)
+    G = 2065.0
+
+    def _readings(self, forward, vertical, lateral, steering_deg, seed=0):
+        """造一个车：转向柱朝车头往下斜 27°，IMU 随便怎么贴，方向盘按 steering_deg 转。"""
+        rng = np.random.default_rng(seed)
+        mount, _ = np.linalg.qr(rng.normal(size=(3, 3)))          # IMU 贴在方向盘上的朝向
+        t = self.TILT
+        # 车的坐标里的比力（g）：前 f、左 l、上 z；静止时是 (0, 0, 1)。
+        along = forward * np.cos(t) - (1 + vertical) * np.sin(t)     # 沿转向柱 u
+        face = forward * np.sin(t) + (1 + vertical) * np.cos(t)      # 方向盘平面里朝上那根
+        phi = np.radians(steering_deg)
+        column = np.column_stack([along, np.cos(phi) * face + np.sin(phi) * lateral,
+                                  -np.sin(phi) * face + np.cos(phi) * lateral])
+        return column @ mount.T * self.G, mount[:, 0]
+
+    def test_forward_and_vertical_do_not_depend_on_steering(self) -> None:
+        from ppg_collector.vehicle import vehicle_acceleration
+        n = 4000
+        forward, vertical = np.zeros(n), np.zeros(n)
+        forward[1000:1100] = -0.35                                   # 急刹
+        forward[2000:2200] = 0.2                                     # 起步
+        vertical[3000:3050] = np.sin(np.arange(50)) * 0.15           # 过减速带
+        steering = 540 * np.sin(np.arange(n) / 300)                  # 方向盘一直在左右打
+        acc, axis = self._readings(forward, vertical, np.zeros(n), steering)
+        for sign in (1, -1):                                         # 转向柱方向正负都行
+            result = vehicle_acceleration(acc, sign * axis)
+            self.assertAlmostEqual(result.tilt_deg, 27.0, places=6)
+            self.assertAlmostEqual(result.g_counts, self.G, places=6)
+            self.assertTrue(np.allclose(result.forward, forward, atol=1e-9))
+            self.assertTrue(np.allclose(result.vertical, vertical, atol=1e-9))
+
+    def test_cornering_leaks_only_a_little(self) -> None:
+        from ppg_collector.vehicle import vehicle_acceleration
+        n = 3000
+        lateral = np.zeros(n)
+        lateral[1000:1600] = 0.3                                     # 0.3 g 的弯
+        acc, axis = self._readings(np.zeros(n), np.zeros(n), lateral, np.full(n, 90.0), seed=1)
+        result = vehicle_acceleration(acc, axis)
+        self.assertLess(np.abs(result.forward).max(), 0.03)
+        self.assertLess(np.abs(result.vertical).max(), 0.05)
+        self.assertIsNone(vehicle_acceleration(np.zeros((10, 3)), axis))
 
 
 class TimelineCanvasTests(unittest.TestCase):

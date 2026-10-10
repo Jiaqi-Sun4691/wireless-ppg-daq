@@ -92,6 +92,7 @@ from .viewer import (
     MAGNITUDE,
     MIN_WINDOW_S,
     SIGNALS,
+    VEHICLE_KEYS,
     SessionData,
     SubplotView,
     build_panels,
@@ -2053,10 +2054,10 @@ class PPGCollectorApp:
             available = data.has(signal)
             for check in self.viewer_checks[signal.key]:
                 check.configure(state="normal" if available else "disabled")
-            if not available and signal.key != "steering":
+            if not available and signal.key != "steering" and signal.key not in VEHICLE_KEYS:
                 missing.append(signal.label)
         self.viewer_labels_check.configure(state="normal" if data.has_labels else "disabled")
-        notes = [f"方向盘转角：{data.steering_note}。"]
+        notes = [f"方向盘转角：{data.steering_note}。", f"前后、上下加速度：{data.vehicle_note}。"]
         if missing:
             notes.append(f"这次没有：{'、'.join(missing)}。")
         if not data.has_labels:

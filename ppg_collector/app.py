@@ -1959,7 +1959,7 @@ class PPGCollectorApp:
         self.viewer_length_var = tk.StringVar(value="")
         tk.Label(nav, textvariable=self.viewer_length_var, bg=COLORS["surface"], fg=COLORS["text"],
                  font=("Menlo", 11), width=20, anchor="e").grid(row=1, column=2, sticky="e", pady=(6, 0))
-        # 按住滑条：纵轴先不动、播放先停；松手再按新窗口定纵轴。
+        # 按住滑条：播放先停，交给你拖（纵轴边拖边滑过去，松手不再变）。
         for scale in (self.viewer_scale, self.viewer_length_scale):
             scale.bind("<ButtonPress-1>", lambda _event: self.viewer_timeline.begin_drag(), add="+")
             scale.bind("<ButtonRelease-1>", lambda _event: self.viewer_timeline.end_drag(), add="+")

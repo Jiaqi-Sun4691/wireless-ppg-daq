@@ -1507,7 +1507,7 @@ class TimelineCanvasTests(unittest.TestCase):
         self.assertEqual(timeline.window, (0.0, 10.0))
         timeline.pan(10.0)
         self.assertAlmostEqual(timeline.low + timeline.length, data.duration)
-        # 按住波形往左拖半个宽度：时间往后走半个窗口；拖动中纵轴不动。
+        # 按住波形往左拖半个宽度：时间往后走半个窗口；数据还在纵轴范围里，纵轴不动。
         timeline.set_window(2.0, 6.0)
         limits = list(timeline.ylims)
         x_mid = (timeline.x0 + timeline.x1) / 2
@@ -1587,6 +1587,49 @@ class TimelineCanvasTests(unittest.TestCase):
         self.assertEqual(speed_from_position(position_from_speed(1.0)), 1.0)
         self.assertEqual(speed_from_position(position_from_speed(2.0)), 2.0)
         self.assertEqual(speed_from_position(5.0), 10.0)          # 超出范围就停在头上
+
+    def _settle(self, timeline) -> None:
+        import time
+        started = time.monotonic()
+        while timeline._glide_job is not None and time.monotonic() - started < 2:
+            self.root.update()
+
+    def test_y_axis_glides_while_dragging_and_stays_after_release(self) -> None:
+        import time
+        timeline, data, _changes, _states = self._timeline()
+        finger = data.columns["finger"]
+        finger[200:] = 2000 + 4 * (finger[200:] - 2000)          # 后半段振幅大 4 倍
+        timeline.set_window(0.0, 4.0)
+        self._settle(timeline)
+        small = timeline.ylims[0]
+        # 稍微挪一点、数据还在范围里：纵轴一点不动。
+        timeline.begin_drag()
+        timeline.set_window(0.5, 4.0)
+        self.assertEqual(timeline._ygoal[0], small)
+        # 拖到振幅大的那段：不是一下子跳过去，而是一步步滑过去。
+        timeline.set_window(12.0, 4.0)
+        self.assertEqual(timeline.ylims[0], small)
+        goal = timeline._ygoal[0]
+        self.assertGreater(goal[1] - goal[0], 3 * (small[1] - small[0]))
+        self.root.update()
+        time.sleep(0.03)
+        self.root.update()
+        lo, hi = timeline.ylims[0]
+        self.assertTrue(goal[0] < lo < small[0] and small[1] < hi < goal[1], (small, (lo, hi), goal))
+        self._settle(timeline)
+        self.assertEqual(timeline.ylims[0], goal)
+        # 松手以后什么都不再变。
+        frame = timeline.canvas.coords(timeline.line_items[0][0])
+        timeline.end_drag()
+        self.root.update()
+        self.assertEqual(timeline.ylims[0], goal)
+        self.assertEqual(timeline.canvas.coords(timeline.line_items[0][0]), frame)
+        # 还没滑完就按播放：直接到位，播放中不再变。
+        timeline.set_window(0.0, 4.0)
+        timeline.play(1.0)
+        self.assertIsNone(timeline._glide_job)
+        self.assertEqual(timeline.ylims, timeline._ygoal)
+        timeline.pause()
 
     def test_playback_keeps_the_waveform_steady(self) -> None:
         """播放时纵轴不动、抽稀的分组不跟着滑：同一段数据每一帧画出来都一样。"""

@@ -10,8 +10,11 @@
 时间刻度线一直贯穿所有子图——严格时间对齐。
 
 播放：窗口按真实时间往前走（1× 就是 1 秒走 1 秒），速度 0.5×～10×。播放和暂停
-都不动纵轴——一边播一边缩放波形忽高忽低，一按暂停就缩放也像波形变了。纵轴只在
-你自己拖完、缩放完、调完窗口松手时按新窗口重新定。
+都不动纵轴——一边播一边缩放波形忽高忽低，一按暂停就缩放也像波形变了。
+
+纵轴跟着窗口缩放时，你拖、缩放、拉滑条的过程中纵轴就跟着走，而且是用 0.2 秒左右
+滑过去，不是一下子跳；松手以后什么都不再变。数据还在纵轴范围里、占了一半以上高度
+时纵轴干脆不动，稍微挪一点不会一直跟着抖。
 
 画的时候窗口起点对齐到整像素：1 分钟窗口 1× 播放每帧只该挪零点几个像素，不对齐
 的话每一帧线都落在不同的半个像素上，抗锯齿把线边描得每帧不一样，看着又虚又闪。
@@ -54,6 +57,8 @@ SHADE = "#ECE9F7"            # 操作时间段的浅紫（Tk 画布不支持半�
 DOT_MIN_SPACING_PX = 4       # 相邻采样点隔这么多像素以上，每个采样点画一个小圆点
 DOT_RADIUS = 1.8
 SPEED_MIN, SPEED_MAX = 0.5, 10.0
+YLIM_KEEP_FILL = 0.5         # 数据没出界、还占纵轴一半以上高度：纵轴不动
+YLIM_GLIDE_TAU_S = 0.07      # 纵轴滑向新范围的快慢：0.2 秒走完 95%
 
 
 def speed_from_position(position: float) -> float:
@@ -162,13 +167,15 @@ class TimelineCanvas:
         self.autoscale = True
         self.show_samples = True
         self.low, self.length = 0.0, DEFAULT_WINDOW_S
-        self.ylims: list[tuple[float, float]] = []
+        self.ylims: list[tuple[float, float]] = []             # 现在画的纵轴范围
+        self._ygoal: list[tuple[float, float]] = []            # 纵轴正滑向的范围
+        self._glide_job: str | None = None
+        self._glide_last = 0.0
         self.rows: list[tuple[float, float, float, float]] = []   # 每个子图的 (x0, y0, x1, y1)
         self.timeline_rect: tuple[float, float, float, float] | None = None
         self.overview_rect = (0.0, 0.0, 1.0, 1.0)
         self.x0, self.x1 = float(self.LEFT), 200.0
         self.axis_y = 0.0
-        self._dragging = False
         self._drag: tuple | None = None
         self._wheel_job: str | None = None
         self._layout_job: str | None = None
@@ -238,8 +245,11 @@ class TimelineCanvas:
         self.low, self.length = float(start), float(length)
         self._clamp()
         if self._built:
-            # 拖动中纵轴不动，松手再按新窗口定，免得一边拖一边跳。
-            self._render(rescale=self.autoscale and not self._dragging)
+            if self.autoscale:
+                self._retarget()                  # 纵轴跟着新窗口，滑过去
+            if self._glide_job is None:
+                self._render(rescale=False)
+            # 纵轴还在滑：交给滑的那一帧连同新窗口一起画，一帧只画一遍。
 
     def zoom(self, factor: float, center: float | None = None) -> None:
         center = self.low + self.length / 2 if center is None else center
@@ -252,12 +262,9 @@ class TimelineCanvas:
     def begin_drag(self) -> None:
         """你一上手（拖进度条、拖图、滚轮）就先暂停播放，交给你控制。"""
         self.pause()
-        self._dragging = True
 
     def end_drag(self) -> None:
-        self._dragging = False
-        if self._built:
-            self._render(rescale=self.autoscale)
+        """松手：纵轴拖的时候已经跟上了，这里什么都不再变。"""
 
     # ---- 播放 ----
 
@@ -272,6 +279,7 @@ class TimelineCanvas:
             return
         if self.low + self.length >= self.duration - 1e-6:
             self.set_window(0.0, self.length)            # 已经到头：从头放
+        self._finish_glide()                             # 播放中纵轴不动：还没滑完的直接到位
         # 起点先落到整像素上，之后每帧都挪整数个像素，一直在格子上。
         per_pixel = self.length / (self.x1 - self.x0)
         self.low = round(self.low / per_pixel) * per_pixel
@@ -443,22 +451,29 @@ class TimelineCanvas:
     def _x(self, t: np.ndarray | float):
         return self.x0 + (np.asarray(t) - self._draw_low) / self.length * (self.x1 - self.x0)
 
-    def _render(self, rescale: bool) -> None:
+    def _index_range(self, low: float, high: float) -> tuple[int, int]:
+        seconds = self.data.seconds
+        first = max(0, int(np.searchsorted(seconds, low)) - 1)
+        return first, min(seconds.size, int(np.searchsorted(seconds, high)) + 1)
+
+    def _render(self, rescale: bool, force: bool = False) -> None:
+        """rescale：纵轴直接按这个窗口重新定（换内容时）；force：纵轴变了，主图要重画。"""
         canvas, data = self.canvas, self.data
         # 起点对齐到整像素（见文件开头）。self.low 保持精确，播放才不会越走越慢。
         per_second = (self.x1 - self.x0) / self.length
         self._draw_low = min(round(self.low * per_second) / per_second, self.duration - self.length)
         low, high = self._draw_low, self._draw_low + self.length
         frame = (low, self.length, self.x0, self.x1)
-        if not rescale and frame == self._drawn:
+        if not rescale and not force and frame == self._drawn:
             self._move_overview()                         # 没挪满一个像素：主图不用重画
             return
         self._drawn = frame
         seconds = data.seconds
-        first = max(0, int(np.searchsorted(seconds, low)) - 1)
-        last = min(seconds.size, int(np.searchsorted(seconds, high)) + 1)
+        first, last = self._index_range(low, high)
         if rescale or len(self.ylims) != len(self.panels):
-            self._fit_y(first, last)
+            self._stop_glide()
+            self._ygoal = self._goal_ylims(first, last, keep=False)
+            self._set_ylims(self._ygoal)
         created = False
 
         # 时间刻度：竖线贯穿所有子图，下面写时间。
@@ -554,23 +569,90 @@ class TimelineCanvas:
         if self.on_change is not None:
             self.on_change(low, high)
 
-    def _fit_y(self, first: int, last: int) -> None:
-        """每个子图的纵轴：跟着窗口缩放时按窗口里的数据定，否则按整段定。"""
-        canvas = self.canvas
-        self.ylims = []
-        for i, (rect, panel) in enumerate(zip(self.rows, self.panels)):
+    def _goal_ylims(self, first: int, last: int, keep: bool) -> list[tuple[float, float]]:
+        """每个子图的纵轴该是多少：跟着窗口缩放时按窗口里的数据定，否则按整段定。
+
+        keep：数据没出现在的范围外、也还占一半以上高度，就留着现在的目标不动。
+        """
+        goals = []
+        for i, panel in enumerate(self.panels):
             parts = []
             for column, _name, _color in panel.series:
                 values = self.data.series(column)
                 parts.append(values[first:last] if self.autoscale else values)
             finite = np.concatenate([p[np.isfinite(p)] for p in parts]) if parts else np.array([])
             if finite.size < 2:
-                self.ylims.append((0.0, 1.0))
-            else:
-                low, high = np.percentile(finite, [0.5, 99.5] if self.autoscale else [0.1, 99.9])
-                pad = (high - low) * 0.08 or max(abs(high) * 0.01, 1.0)
-                self.ylims.append((float(low - pad), float(high + pad)))
-            ylo, yhi = self.ylims[-1]
+                goals.append((0.0, 1.0))
+                continue
+            low, high = np.percentile(finite, [0.5, 99.5] if self.autoscale else [0.1, 99.9])
+            held = self._ygoal[i] if keep and i < len(self._ygoal) else None
+            if held is not None and held[0] <= low and high <= held[1] \
+                    and high - low >= YLIM_KEEP_FILL * (held[1] - held[0]):
+                goals.append(held)
+                continue
+            pad = (high - low) * 0.08 or max(abs(high) * 0.01, 1.0)
+            goals.append((float(low - pad), float(high + pad)))
+        return goals
+
+    def _retarget(self) -> None:
+        """窗口变了：算新的纵轴目标，和现在不一样就开始滑过去。"""
+        if len(self._ygoal) != len(self.panels):
+            return
+        goals = self._goal_ylims(*self._index_range(self.low, self.low + self.length), keep=True)
+        if goals == self._ygoal:
+            return
+        self._ygoal = goals
+        if self._glide_job is None:
+            self._glide_last = time.monotonic()
+            self._glide_job = self.canvas.after_idle(self._queue_glide)
+
+    def _queue_glide(self) -> None:
+        # 和播放一样：先让 Tk 把上一帧画到屏幕上（空闲时才画），再排下一帧；
+        # 一帧至少隔 16 ms，画得慢的时候不额外等。
+        if self._glide_job is not None:
+            delay = max(1, round((self._glide_last + 0.016 - time.monotonic()) * 1000))
+            self._glide_job = self.canvas.after(delay, self._glide_tick)
+
+    def _glide_tick(self) -> None:
+        try:
+            now = time.monotonic()
+            k = 1.0 - math.exp(-(now - self._glide_last) / YLIM_GLIDE_TAU_S)
+            self._glide_last = now
+            limits, done = [], True
+            for (lo, hi), (goal_lo, goal_hi) in zip(self.ylims, self._ygoal):
+                lo, hi = lo + (goal_lo - lo) * k, hi + (goal_hi - hi) * k
+                if max(abs(goal_lo - lo), abs(goal_hi - hi)) < 0.003 * (goal_hi - goal_lo):
+                    lo, hi = goal_lo, goal_hi                  # 差不到一个像素：到位
+                else:
+                    done = False
+                limits.append((lo, hi))
+            self._set_ylims(limits)
+            self._render(rescale=False, force=True)        # 连同拖到的新窗口一起画
+            self._glide_job = None if done else self.canvas.after_idle(self._queue_glide)
+        except tk.TclError:                       # 窗口已经关了
+            self._glide_job = None
+
+    def _stop_glide(self) -> None:
+        if self._glide_job is not None:
+            try:
+                self.canvas.after_cancel(self._glide_job)
+            except tk.TclError:
+                pass
+            self._glide_job = None
+
+    def _finish_glide(self) -> None:
+        """还在滑的纵轴直接到位（开始播放时：播放中纵轴不动）。"""
+        if self._glide_job is not None:
+            self._stop_glide()
+            self._set_ylims(self._ygoal)
+            self._render(rescale=False, force=True)
+
+    def _set_ylims(self, limits: list[tuple[float, float]]) -> None:
+        """纵轴范围和左边的刻度。"""
+        canvas = self.canvas
+        self.ylims = list(limits)
+        for i, rect in enumerate(self.rows):
+            ylo, yhi = self.ylims[i]
             x0, y0, x1, y1 = rect
             ticks = [t for t in nice_ticks(ylo, yhi, 3) if ylo <= t <= yhi]
             step = ticks[1] - ticks[0] if len(ticks) > 1 else (yhi - ylo)

@@ -1,0 +1,11 @@
+board-gauge.stl              32 triangles   volume   957.09 mm3   bad edges 0   degenerate 0
+common-lid.stl             4328 triangles   volume  4697.24 mm3   bad edges 0   degenerate 0
+finger-saddle-30.stl        632 triangles   volume  4525.89 mm3   bad edges 0   degenerate 0
+finger-saddle-34.stl        620 triangles   volume  4466.77 mm3   bad edges 0   degenerate 0
+finger-saddle-38.stl        624 triangles   volume  4411.67 mm3   bad edges 0   degenerate 0
+imu-gauge.stl                12 triangles   volume   672.00 mm3   bad edges 0   degenerate 0
+ppg-gauge.stl               228 triangles   volume   602.01 mm3   bad edges 0   degenerate 0
+wheel-base-30.stl          3672 triangles   volume  5706.83 mm3   bad edges 0   degenerate 0
+wheel-base-34.stl          3668 triangles   volume  5659.43 mm3   bad edges 0   degenerate 0
+wheel-base-38.stl          3664 triangles   volume  5615.32 mm3   bad edges 0   degenerate 0
+wrist-base.stl            18508 triangles   volume  4346.36 mm3   bad edges 0   degenerate 0

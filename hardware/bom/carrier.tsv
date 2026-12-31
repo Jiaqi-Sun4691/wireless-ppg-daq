@@ -1,0 +1,9 @@
+Reference	Qty	Value or target	Footprint	Notes
+U1	1	ESP32-C6-MINI-1-N4	PPG:ESP32-C6-MINI-1-A0	Onboard PCB antenna
+R1 R2 R3 R4	4	10k 1%	0402	EN, IO8, IO9, ADC series
+R5	1	20k 1%	0402	ADC shunt
+R6 R7	2	4.7k 1%	0402	Verify module pull-ups before fitting
+C1	1	10uF X5R 10V	0603	Check effective capacitance at 3.3V bias
+C2 C4	2	100nF X7R 10V	0402	Supply and ADC
+C3	1	1uF X5R 10V	0402	Check EN time constant
+TP1-TP14	0	Bare pads	PCB	Use 3.3V UART fixture and regulated bench supply

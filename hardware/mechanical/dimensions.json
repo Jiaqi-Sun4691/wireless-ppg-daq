@@ -1,0 +1,13 @@
+{
+  "units": "mm",
+  "pcb_width": 22.0, "pcb_length": 19.6, "pcb_thickness": 1.0,
+  "pcb_center_y": -2.7, "pcb_bottom_z": 4.4,
+  "module_width": 13.2, "module_length": 16.6, "module_height": 2.4,
+  "module_origin_y": 1.5, "antenna_overhang": 5.4,
+  "case_width": 35, "case_length": 29, "lid_z": 5.6, "case_height": 14,
+  "board_clearance": 0.30, "bolt_dx": 14.3, "bolt_dy": 10,
+  "ppg_diameter": 16, "ppg_height": 3.0, "ppg_clearance": 0.30, "aperture": 13.4,
+  "imu_gauge": [16, 14, 3],
+  "strap_width": 20, "strap_gap": 3.6, "strap_side_margin": 0.6,
+  "rim_diameters": [30,34,38], "liner_compressed": 0.7
+}

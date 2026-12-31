@@ -1,0 +1,11 @@
+# Ignore local KiCad state and backups. Root CSV/data protections still apply.
+*.kicad_prl
+*.kicad_sch-bak
+*.kicad_pcb-bak
+*-backups/
+~*
+*.lck
+fp-info-cache
+.DS_Store
+*.FCStd1
+*.3mf~

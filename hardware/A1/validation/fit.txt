@@ -1,0 +1,13 @@
+insulating-tray [45.01, 42.01, 4.76] 3812.8
+gauge-pcba-envelope [32.0, 38.75, 5.9] 1977.0
+gauge-cell-envelope [26.003, 32.003, 6.503] 5402.4
+optical-face-wrist [57.606, 42.012, 4.511] 5259.7
+cover-wrist [45.012, 42.012, 9.561] 9589.3
+wrist nominal solid interference check passed
+cover-rim-30 [45.012, 19.576, 42.012] 14545.2
+rim-30 nominal solid interference check passed
+optical-face-rim [45.012, 42.012, 4.511] 4551.6
+cover-rim-34 [45.012, 19.58, 42.012] 14398.9
+rim-34 nominal solid interference check passed
+cover-rim-38 [45.012, 19.555, 42.012] 14262.9
+rim-38 nominal solid interference check passed

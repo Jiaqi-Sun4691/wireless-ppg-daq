@@ -1,0 +1,9 @@
+{
+ "units":"mm", "pcb":[32,32,1], "overhang":5.4,
+ "board_z":3.35, "ppg":[0,16], "usb":[0,28.35], "slider":[10.55,29.85],
+ "battery_header":[11.7,6.0], "imu":[10.8,13.4], "charge_led":[-10,29.5],
+ "reset":[-12.7,3.2], "boot":[-12.7,7.5],
+ "cell_max":[26,32,6.5], "cell_z":9.25,
+ "body":[45,42,18.8], "strap":20, "strap_slot":3.6,
+ "rim_samples":[30,34,38]
+}

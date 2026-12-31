@@ -1,0 +1,9 @@
+cover-rim-30.stl           4820 triangles   volume 14553.97 mm3   bad edges 0   degenerate 0
+cover-rim-34.stl           4820 triangles   volume 14409.24 mm3   bad edges 0   degenerate 0
+cover-rim-38.stl           4824 triangles   volume 14273.83 mm3   bad edges 0   degenerate 0
+cover-wrist.stl            4436 triangles   volume  9589.07 mm3   bad edges 0   degenerate 0
+gauge-cell-envelope.stl     252 triangles   volume  5402.38 mm3   bad edges 0   degenerate 0
+gauge-pcba-envelope.stl     164 triangles   volume  1976.98 mm3   bad edges 0   degenerate 0
+insulating-tray.stl        1580 triangles   volume  3812.59 mm3   bad edges 0   degenerate 0
+optical-face-rim.stl       4516 triangles   volume  4551.28 mm3   bad edges 0   degenerate 0
+optical-face-wrist.stl     5380 triangles   volume  5259.33 mm3   bad edges 0   degenerate 0

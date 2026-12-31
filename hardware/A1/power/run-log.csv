@@ -1,0 +1,1 @@
+node,pcb,firmware,pack,capacity_mAh,temp_C,mode,ppg_Hz,imu_Hz,led_mA,adc_range,tx_dBm,batch_ms,mean_mA,peak_mA,min_3v3_V,drop_pct,skew_ms,fifo_overflows,clip_pct,eer_pct,runtime_h,charge_h,max_pack_C,notes

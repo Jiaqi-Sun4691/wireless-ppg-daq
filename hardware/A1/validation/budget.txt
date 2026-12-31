@@ -1,0 +1,11 @@
+Capacity budget 400.0 mAh | mean limit for 8 h = 50.00 mA
+Assumed battery_mA,estimated_h
+20,20.00
+30,13.33
+35,11.43
+40,10.00
+50,8.00
+65,6.15
+80,5.00
+100,4.00
+Charge CC nominal mA 178.4 | upper mA 197.4 | ideal CC-only time 2.80 h
